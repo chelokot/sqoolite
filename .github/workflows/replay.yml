@@ -20,11 +20,16 @@ jobs:
           ./testfixture test/replayrand.test
           ./testfixture test/replayfault.test
           ./testfixture test/concurrent.test
+          ./testfixture test/concfault.test
       - name: Serializability under contention and kill -9
         run: |
           gcc -O1 -g -fsanitize=address,undefined -DSQLITE_DEBUG -I. test/replaystress.c sqlite3.c -o replaystress -lm
           ./replaystress stress.db 4 300 $GITHUB_RUN_NUMBER
           ./replaystress stress.db 4 300 $GITHUB_RUN_NUMBER 30
+      - name: Transactions wait only for those they would conflict with
+        run: |
+          gcc -O1 -g -fsanitize=address,undefined -DSQLITE_DEBUG -I. test/replayqueue.c sqlite3.c -o replayqueue -lm
+          ./replayqueue queue.db
       - uses: actions/upload-artifact@v7
         with:
           name: sqoolite-amalgamation
