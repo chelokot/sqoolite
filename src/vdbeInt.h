@@ -534,6 +534,9 @@ struct Vdbe {
 #ifndef SQLITE_OMIT_CONCURRENT
   u32 iReplayTx;          /* Transaction that most recently ran this */
   int iReplayRun;         /* Current run within iReplayTx, or -1 */
+  u32 iReplaySql;         /* Hash of zSql, or 0 if not yet calculated */
+  u64 mReplayRead;        /* Mask of b-trees opened for reading */
+  u64 mReplayWrite;       /* Mask of b-trees opened for writing */
   struct ReplaySql *pReplaySql;      /* SQL text object within iReplayTx */
   struct ReplaySpool *pReplaySpool;  /* Rows read ahead by COMMIT */
 #endif

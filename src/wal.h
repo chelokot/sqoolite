@@ -147,6 +147,7 @@ int sqlite3WalUpgradeSnapshot(Wal *pWal, int *pbChanged);
 
 /* Return the change counter belonging to the current snapshot */
 u32 sqlite3WalChange(Wal *pWal);
+int sqlite3WalSnapshotState(Wal *pWal, Bitvec *pAllRead);
 #endif /* SQLITE_OMIT_CONCURRENT */
 
 #ifdef SQLITE_ENABLE_ZIPVFS

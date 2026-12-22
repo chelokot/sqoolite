@@ -124,6 +124,13 @@ typedef struct PgHdr DbPage;
 #define PAGER_FLAGS_MASK            0x38  /* All above except SYNCHRONOUS */
 
 /*
+** Values returned by sqlite3PagerSnapshotState()
+*/
+#define SNAPSHOT_CURRENT   0      /* There is no newer snapshot */
+#define SNAPSHOT_STALE     1      /* There is, but pages read are unchanged */
+#define SNAPSHOT_CONFLICT  2      /* A page that was read has been modified */
+
+/*
 ** The remainder of this file contains the declarations of the functions
 ** that make up the Pager sub-system API. See source code comments for 
 ** a detailed description of each routine.
@@ -251,6 +258,7 @@ void sqlite3PagerSetDbsize(Pager *pPager, Pgno);
 int sqlite3PagerIsWal(Pager*);
 i64 sqlite3PagerOverflow(Pager*);
 u32 sqlite3PagerWalChange(Pager*);
+int sqlite3PagerSnapshotState(Pager*);
 #else
 # define sqlite3PagerEndConcurrent(x)
 # define sqlite3PagerUsePage(x, y) SQLITE_OK

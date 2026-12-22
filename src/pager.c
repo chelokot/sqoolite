@@ -6722,6 +6722,16 @@ u32 sqlite3PagerWalChange(Pager *pPager){
 
 /* !defined(SQLITE_OMIT_CONCURRENT)
 **
+** Compare the snapshot used by the current CONCURRENT transaction with the
+** most recent one. Return one of the SNAPSHOT_* values.
+*/
+int sqlite3PagerSnapshotState(Pager *pPager){
+  if( !pagerUseWal(pPager) || pPager->pAllRead==0 ) return SNAPSHOT_CURRENT;
+  return sqlite3WalSnapshotState(pPager->pWal, pPager->pAllRead);
+}
+
+/* !defined(SQLITE_OMIT_CONCURRENT)
+**
 ** If this is a WAL mode connection and the WRITER lock is currently held,
 ** relinquish it.
 */

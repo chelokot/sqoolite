@@ -4103,6 +4103,45 @@ int sqlite3WalUpgradeSnapshot(Wal *pWal, int *pbChanged){
 u32 sqlite3WalChange(Wal *pWal){
   return pWal->hdr.iChange;
 }
+
+/*
+** Implementation of sqlite3PagerSnapshotState(). No lock is held, so the
+** answer might be out of date by the time it is returned.
+*/
+static int walSnapshotState(Wal *pWal, Bitvec *pAllRead){
+  WalIndexHdr head;
+  int iHash;
+  if( walIndexLoadHdr(pWal, &head) ) return SNAPSHOT_CONFLICT;
+  if( memcmp(&pWal->hdr, &head, sizeof(head))==0 ) return SNAPSHOT_CURRENT;
+  if( memcmp(pWal->hdr.aSalt, head.aSalt, sizeof(head.aSalt)) ){
+    return SNAPSHOT_CONFLICT;
+  }
+  for(iHash=walFramePage(pWal->hdr.mxFrame+1);
+      iHash<=walFramePage(head.mxFrame);
+      iHash++
+  ){
+    WalHashLoc sLoc;
+    u32 i;
+    if( walHashGet(pWal, iHash, &sLoc)!=SQLITE_OK ) return SNAPSHOT_CONFLICT;
+    for(i=MAX(sLoc.iZero, pWal->hdr.mxFrame)+1; i<=head.mxFrame; i++){
+      u32 iEntry = i - sLoc.iZero;
+      if( iEntry>(iHash==0 ? HASHTABLE_NPAGE_ONE : HASHTABLE_NPAGE) ) break;
+      if( sLoc.aPgno[iEntry-1]>1
+       && sqlite3BitvecTestNotNull(pAllRead, sLoc.aPgno[iEntry-1])
+      ){
+        return SNAPSHOT_CONFLICT;
+      }
+    }
+  }
+  return SNAPSHOT_STALE;
+}
+int sqlite3WalSnapshotState(Wal *pWal, Bitvec *pAllRead){
+  int eRet = SNAPSHOT_CONFLICT;
+  SEH_TRY {
+    eRet = walSnapshotState(pWal, pAllRead);
+  } SEH_EXCEPT( eRet = SNAPSHOT_CONFLICT; )
+  return eRet;
+}
 #endif   /* SQLITE_OMIT_CONCURRENT */
 
 /*
