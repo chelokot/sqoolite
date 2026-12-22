@@ -4689,14 +4689,14 @@ static int btreeRelocateRange(
       ** (i.e. pgno>=iFirst), then discard it and allocate another.  */
       do {
         rc = allocateBtreePage(pBt, &pFree, &iNew, 0, 0);
-        if( iNew>=iFirst ){
+        if( rc==SQLITE_OK && iNew>=iFirst ){
           assert( sqlite3PagerPageRefcount(pFree->pDbPage)==1 );
           assert( iNew>iPg );
           sqlite3PcacheDrop(pFree->pDbPage);
           pMap->aPtr[iNew - pMap->iFirst].eType = 0;
           pFree = 0;
         }
-      }while( pFree==0 );
+      }while( rc==SQLITE_OK && pFree==0 );
 
       assert( rc!=SQLITE_OK || iNew<iFirst );
       if( rc==SQLITE_OK ){
