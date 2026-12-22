@@ -29,20 +29,20 @@ and a 5 s timeout. sqoolite runs a plain `BEGIN` without any settings.
 
 | Processes | Work | | SQLite tx/s | p99 | failed | sqoolite tx/s | p99 | failed |
 |---:|---:|---|---:|---:|---:|---:|---:|---:|
-| 16 | 5 ms | own row each | 198 | 3538 ms | 0 | **3049** | **6 ms** | 0 |
-| 64 | 5 ms | own row each | 203 | 5007 ms | 6.8% | **10302** | **19 ms** | **0** |
-| 200 | 10 ms | own row each | 114 | 5011 ms | 42% | **9972** | **122 ms** | **0** |
-| 16 | 5 ms | own row each, and one more process that never commits | 0 | | 100% | **2867** | **12 ms** | **0** |
-| 16 | 5 ms | all the same row | 198 | 3538 ms | 0 | 199 | **361 ms** | 0 |
-| 16 | 5 ms | all take the oldest job | 196 | 3538 ms | 0 | 198 | **351 ms** | 0 |
-| 16 | 5 ms | two random rows of 1000 | 196 | 3938 ms | 0 | **370** | **418 ms** | 0.2% |
-| 16 | none | own row each | 11031 | 1 ms | 0 | 11939 | 35 ms | 0 |
-| 16 | none | all the same row | **19195** | 1 ms | 0 | 7861 | 22 ms | 0 |
+| 16 | 5 ms | own row each | 198 | 3138 ms | 0 | **3028** | **8 ms** | 0 |
+| 64 | 5 ms | own row each | 205 | 5007 ms | 7.2% | **9234** | **49 ms** | **0** |
+| 200 | 10 ms | own row each | 126 | 5017 ms | 22% | **8432** | **195 ms** | **0** |
+| 16 | 5 ms | own row each, and one more process that never commits | 0 | | 100% | **3006** | **7 ms** | **0** |
+| 16 | 5 ms | all the same row | 198 | 3137 ms | 0 | 200 | **359 ms** | 0 |
+| 16 | 5 ms | all take the oldest job | 197 | 3138 ms | 0 | 200 | **346 ms** | 0 |
+| 16 | 5 ms | two random rows of 1000 | 196 | 3138 ms | **0** | **394** | **409 ms** | 0.25% |
+| 16 | none | own row each | **51958** | 0.04 ms | 0 | 29898 | 11 ms | 0 |
+| 16 | none | all the same row | 28576 | 0.13 ms | 0 | 35447 | 8 ms | 0 |
 
-Median of three interleaved runs on a laptop that was also running other jobs, so
-expect the last two rows to vary by a factor of two either way. There SQLite lets
-one process run for a long time while the others starve: its longest wait was
-1.2 to 1.7 s, that of sqoolite 0.2 s or less.
+Median of three interleaved runs of [test/replaybench.c](test/replaybench.c) on a
+laptop that was also running other jobs. The last two rows vary by a factor of two
+between runs. There SQLite lets one process run for a long time while the others
+starve: its longest wait was 1.3 s, that of sqoolite 0.12 s.
 
 With a single process that does no work between statements, a transaction takes
 between 9% less and 1% more time than `BEGIN IMMEDIATE` in SQLite.
