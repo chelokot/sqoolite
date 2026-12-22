@@ -558,6 +558,7 @@ struct RollbackEntry {
 };
 struct BtreePtrmap {
   Pgno iFirst;                    /* First new page number aPtr[0] */
+  u32 aFreelist[2];               /* Free-list fields of page 1 in snapshot */
 
   int nPtrAlloc;                  /* Allocated size of aPtr[] array */
   PtrmapEntry *aPtr;              /* Array of parent page numbers */
@@ -712,8 +713,9 @@ static int btreePtrmapAllocate(BtShared *pBt){
     if( pMap==0 ){
       rc = SQLITE_NOMEM;
     }else{
-      memset(&pBt->pPage1->aData[32], 0, sizeof(u32)*2);
       memset(pMap, 0, sizeof(BtreePtrmap));
+      memcpy(pMap->aFreelist, &pBt->pPage1->aData[32], sizeof(u32)*2);
+      memset(&pBt->pPage1->aData[32], 0, sizeof(u32)*2);
       pMap->iFirst = pBt->nPage + 1;
       pBt->pMap = pMap;
     }
@@ -4729,10 +4731,12 @@ static int btreeFixUnlocked(Btree *p){
   Pgno iTrunk = get4byte(&p1[32]);
   Pgno nPage = btreePagecount(pBt);
   u32 nFree = get4byte(&p1[36]);
+  int bRead = 0;
 
   assert( pBt->pMap );
-  rc = sqlite3PagerUpgradeSnapshot(pPager, pPage1->pDbPage);
+  rc = sqlite3PagerUpgradeSnapshot(pPager, pPage1->pDbPage, &bRead);
   assert( p1==pPage1->aData );
+  if( bRead==0 ) memcpy(&p1[32], pMap->aFreelist, sizeof(u32)*2);
 
   if( rc==SQLITE_OK ){
     Pgno nHPage = get4byte(&p1[28]);

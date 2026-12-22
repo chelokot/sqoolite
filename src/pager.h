@@ -246,7 +246,7 @@ int sqlite3PagerUsePage(Pager*, Pgno);
 void sqlite3PagerEndConcurrent(Pager*);
 int sqlite3PagerBeginConcurrent(Pager*);
 void sqlite3PagerDropExclusiveLock(Pager*);
-int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage*);
+int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage*, int *pbRead);
 void sqlite3PagerSetDbsize(Pager *pPager, Pgno);
 int sqlite3PagerIsWal(Pager*);
 i64 sqlite3PagerOverflow(Pager*);

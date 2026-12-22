@@ -6668,7 +6668,7 @@ int sqlite3PagerExclusiveLock(Pager *pPager, PgHdr *pPage1, Pgno *piConflict){
 **
 ** SQLITE_OK is returned if successful, or an SQLite error code otherwise.
 */
-int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage *pPage1){
+int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage *pPage1, int *pbRead){
   int rc;
   int bChanged = 0;
 
@@ -6680,10 +6680,11 @@ int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage *pPage1){
   sqlite3PcacheTruncate(pPager->pPCache, pPager->dbSize);
 
   /* Page 1 need not be read again if it is clean and there is no newer
-  ** snapshot. */
+  ** snapshot. In this case *pbRead is not set. */
   rc = sqlite3WalUpgradeSnapshot(pPager->pWal, &bChanged);
   if( rc==SQLITE_OK && (bChanged || sqlite3PagerIswriteable(pPage1)) ){
     rc = readDbPage(pPage1);
+    *pbRead = 1;
   }
 
   return rc;

@@ -1375,8 +1375,7 @@ void sqlite3RowidSeqClose(sqlite3 *db, Db *pDb){
   if( pSeq ){
     assert( pSeq->nRange==0 );
     if( pSeq->fd ){
-      int bLast = sqlite3OsLock(pSeq->fd, RESERVED_LOCK)==SQLITE_OK
-               && sqlite3OsLock(pSeq->fd, EXCLUSIVE_LOCK)==SQLITE_OK;
+      int bLast = sqlite3OsLock(pSeq->fd, EXCLUSIVE_LOCK)==SQLITE_OK;
       sqlite3OsShmUnmap(pSeq->fd, bLast);
       if( bLast ){
         sqlite3OsDelete(sqlite3PagerVfs(sqlite3BtreePager(pDb->pBt)),
