@@ -249,6 +249,8 @@ void sqlite3PagerDropExclusiveLock(Pager*);
 int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage*);
 void sqlite3PagerSetDbsize(Pager *pPager, Pgno);
 int sqlite3PagerIsWal(Pager*);
+i64 sqlite3PagerOverflow(Pager*);
+u32 sqlite3PagerWalChange(Pager*);
 #else
 # define sqlite3PagerEndConcurrent(x)
 # define sqlite3PagerUsePage(x, y) SQLITE_OK

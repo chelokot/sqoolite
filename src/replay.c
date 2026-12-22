@@ -1,0 +1,1417 @@
+/*
+** 2026-12-22
+**
+** The author disclaims copyright to this source code.  In place of
+** a legal notice, here is a blessing:
+**
+**    May you do good and not evil.
+**    May you find forgiveness for yourself and forgive others.
+**    May you share freely, never taking more than you give.
+**
+*************************************************************************
+** This file implements transaction replay.
+**
+** When replay is enabled (PRAGMA replay=ON), an ordinary BEGIN opens a
+** "BEGIN CONCURRENT" transaction. No lock is held while the application
+** is working. In the meantime this module records each statement run by the
+** transaction, along with a digest of everything the application was able to
+** observe: result rows, error codes, change counts and the last insert rowid.
+**
+** If the COMMIT finds that another connection has modified a page that the
+** transaction read, then instead of failing with SQLITE_BUSY_SNAPSHOT this
+** module:
+**
+**   1) rolls the transaction back,
+**   2) opens a "BEGIN IMMEDIATE" transaction,
+**   3) runs the recorded statements again, and
+**   4) commits, provided that the digest is unchanged.
+**
+** If the digest is unchanged then the application would have issued the very
+** same statements had the transaction run at the point where it is now being
+** committed, so the outcome is that of a serial execution. If the digest is
+** different then there is a genuine conflict, and SQLITE_BUSY_SNAPSHOT is
+** returned to the application.
+**
+** The same mechanism is used to upgrade a transaction part way through to
+** one that holds the write lock ("escalation"). This is done before running
+** statements that may not be part of a CONCURRENT transaction, such as those
+** that modify the schema, and when the log grows too large.
+**
+** The second half of this file allocates rowids. Two concurrent transactions
+** that insert into the same table would normally both be assigned the rowid
+** following the largest one in their snapshot, and so the transaction that
+** commits last would observe a different rowid when replayed. To avoid this
+** connections coordinate using a small file named "<database>-ids". The file
+** is purely advisory. If it is missing, stale or damaged then some extra
+** conflicts or gaps in the sequence of rowids might result, but nothing else.
+*/
+#include "sqliteInt.h"
+#include "vdbeInt.h"
+
+#ifndef SQLITE_OMIT_CONCURRENT
+
+/*
+** Once the log and the uncommitted pages of a transaction exceed this many
+** bytes, the transaction is escalated.
+*/
+#ifndef SQLITE_REPLAY_LIMIT
+# define SQLITE_REPLAY_LIMIT (32*1024*1024)
+#endif
+
+typedef struct ReplayRowid ReplayRowid;
+typedef struct ReplayRun ReplayRun;
+typedef struct ReplaySpool ReplaySpool;
+typedef struct ReplaySql ReplaySql;
+typedef struct ReplayStep ReplayStep;
+typedef struct RowidRange RowidRange;
+typedef struct RowidSlot RowidSlot;
+
+/*
+** The text of an SQL statement. Successive runs of the same prepared
+** statement share a single object.
+*/
+struct ReplaySql {
+  ReplaySql *pNext;               /* Next in ReplayLog.pSql list */
+  sqlite3_stmt *pStmt;            /* Idle statement for use by a replay */
+  u8 prepFlags;                   /* Flags for sqlite3_prepare_v3() */
+  char zSql[FLEXARRAY];           /* SQL text */
+};
+
+/* The size (in bytes) of a ReplaySql object with N bytes of SQL text */
+#define SZ_REPLAYSQL(N) (offsetof(ReplaySql,zSql)+(N))
+
+/* A block of nRowid consecutive rowids assigned to table iRoot */
+struct ReplayRowid {
+  Pgno iRoot;                     /* Root page of table */
+  int nRowid;                     /* Number of rowids in block */
+  i64 iFirst;                     /* First rowid in block */
+};
+
+/*
+** One execution of a prepared statement, from the first sqlite3_step() until
+** the statement finishes or is reset.
+*/
+struct ReplayRun {
+  ReplaySql *pSql;                /* SQL text */
+  Mem *aVar;                      /* Copies of bound parameters */
+  int nVar;                       /* Size of aVar[] */
+  int nId, nIdAlloc;              /* Used and allocated size of aId[] */
+  ReplayRowid *aId;              /* Rowids assigned by this run */
+  FastPrng sPrng;                 /* State of db->sPrng when run started */
+  sqlite3_stmt *pStmt;            /* Statement, if open within a replay */
+  int iId;                        /* Current entry of aId[] during a replay */
+  int iIdOff;                     /* Rowids used from aId[iId] */
+};
+
+/*
+** One or more consecutive calls to sqlite3_step() for a single run. Or, if
+** nStep==0, the point at which the application abandoned the run. Or, if
+** iRun<0, a point at which the application read one of the counters belonging
+** to the database handle, as identified by iRun.
+*/
+struct ReplayStep {
+  int iRun;                       /* Index in ReplayLog.aRun[], or REPLAY_* */
+  u32 nStep;                      /* Number of calls to sqlite3_step() */
+  i64 iTime;                      /* Current time as seen by SQL functions */
+  u64 iDigest;                    /* Digest of all observations so far */
+};
+
+/*
+** Negative values for ReplayStep.iRun
+*/
+#define REPLAY_ROWID    (-1)      /* sqlite3_last_insert_rowid() */
+#define REPLAY_CHANGES  (-2)      /* sqlite3_total_changes() */
+
+/*
+** The log of a single transaction.
+*/
+struct ReplayLog {
+  u8 eState;                      /* REPLAY_* value */
+  u8 bDraining;                   /* Rows are being read ahead of COMMIT */
+  u32 iTx;                        /* Identifies this transaction */
+  int nRun, nRunAlloc;            /* Used and allocated size of aRun[] */
+  int nStep, nStepAlloc;          /* Used and allocated size of aStep[] */
+  ReplayRun *aRun;                /* Statement runs, in order of first step */
+  ReplayStep *aStep;              /* Steps, in the order performed */
+  ReplaySql *pSql;                /* List of SQL statements */
+  int iCur;                       /* Run now being stepped, or -1 */
+  i64 iTime;                      /* Time for the step being replayed */
+  i64 nByte;                      /* Approximate size of log in bytes */
+  i64 lastRowid;                  /* db->lastRowid when transaction opened */
+  i64 nChange;                    /* db->nChange when transaction opened */
+  i64 nTotalChange;               /* db->nTotalChange, likewise */
+  u64 aKey[2];                    /* Random key for the digest */
+  u64 aHash[4];                   /* Digest state */
+};
+
+/*
+** Candidate values for ReplayLog.eState
+*/
+#define REPLAY_RECORD   0    /* Recording statements */
+#define REPLAY_ACTIVE   1    /* A replay is underway */
+#define REPLAY_LOCKED   2    /* Write lock is held. Recording not required */
+#define REPLAY_OFF      3    /* Replay is not possible for this transaction */
+#define REPLAY_STALLED  4    /* Rolled back, but the log may be replayed */
+#define REPLAY_FAILED   5    /* Rolled back due to a conflict */
+
+/*
+** Rows read ahead from a SELECT that was still running when the transaction
+** it belongs to was committed or escalated.
+*/
+struct ReplaySpool {
+  int nCol;                       /* Columns per row */
+  int nRow;                       /* Number of rows in aMem[] */
+  int nAlloc;                     /* Number of rows allocated */
+  int iRow;                       /* Next row to return */
+  int rc;                         /* Return code following final row */
+  Mem *aMem;                      /* Array of nCol*nRow values */
+};
+
+/*
+** Mix the 64-bit value iVal into the digest. This is SipHash-1-3, keyed with
+** random values so that collisions may not be engineered.
+*/
+#define REPLAY_ROTL(x,b) (((x)<<(b)) | ((x)>>(64-(b))))
+static void replaySipRound(u64 *v){
+  v[0] += v[1]; v[1] = REPLAY_ROTL(v[1],13); v[1] ^= v[0];
+  v[0] = REPLAY_ROTL(v[0],32);
+  v[2] += v[3]; v[3] = REPLAY_ROTL(v[3],16); v[3] ^= v[2];
+  v[0] += v[3]; v[3] = REPLAY_ROTL(v[3],21); v[3] ^= v[0];
+  v[2] += v[1]; v[1] = REPLAY_ROTL(v[1],17); v[1] ^= v[2];
+  v[2] = REPLAY_ROTL(v[2],32);
+}
+static void replayHashInt(ReplayLog *p, u64 iVal){
+  p->aHash[3] ^= iVal;
+  replaySipRound(p->aHash);
+  p->aHash[0] ^= iVal;
+}
+static void replayHashInit(ReplayLog *p){
+  p->aHash[0] = p->aKey[0] ^ (((u64)0x736f6d65)<<32 | 0x70736575);
+  p->aHash[1] = p->aKey[1] ^ (((u64)0x646f7261)<<32 | 0x6e646f6d);
+  p->aHash[2] = p->aKey[0] ^ (((u64)0x6c796765)<<32 | 0x6e657261);
+  p->aHash[3] = p->aKey[1] ^ (((u64)0x74656462)<<32 | 0x79746573);
+}
+static u64 replayHashFinal(ReplayLog *p){
+  u64 v[4];
+  memcpy(v, p->aHash, sizeof(v));
+  v[2] ^= 0xff;
+  replaySipRound(v);
+  replaySipRound(v);
+  replaySipRound(v);
+  return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
+
+/*
+** Mix a value returned to the application into the digest.
+*/
+static void replayHashMem(ReplayLog *p, const Mem *pMem){
+  int f = pMem->flags;
+  if( f & MEM_Null ){
+    replayHashInt(p, SQLITE_NULL);
+  }else if( f & (MEM_Str|MEM_Blob) ){
+    const char *z = pMem->z;
+    int n = pMem->n;
+    replayHashInt(p, ((u64)n<<8) | (f & MEM_Str ? SQLITE_TEXT : SQLITE_BLOB));
+    for(; n>=8; n-=8, z+=8){
+      u64 x;
+      memcpy(&x, z, 8);
+      replayHashInt(p, x);
+    }
+    if( n>0 ){
+      u64 x = 0;
+      memcpy(&x, z, n);
+      replayHashInt(p, x);
+    }
+    if( f & MEM_Zero ) replayHashInt(p, pMem->u.nZero);
+  }else if( f & (MEM_Int|MEM_IntReal) ){
+    replayHashInt(p, (f & MEM_Int) ? SQLITE_INTEGER : SQLITE_FLOAT);
+    replayHashInt(p, (u64)pMem->u.i);
+  }else{
+    u64 x;
+    assert( f & MEM_Real );
+    memcpy(&x, &pMem->u.r, 8);
+    replayHashInt(p, SQLITE_FLOAT);
+    replayHashInt(p, x);
+  }
+}
+
+/*
+** Mix everything that the application can observe following a call to
+** sqlite3_step() on statement v that returned rc into the digest.
+*/
+static void replayHashStep(sqlite3 *db, Vdbe *v, int rc){
+  ReplayLog *p = db->pReplay;
+  replayHashInt(p, (u64)db->errCode);
+  if( rc==SQLITE_ROW ){
+    int i;
+    replayHashInt(p, v->nResColumn);
+    for(i=0; i<v->nResColumn; i++){
+      replayHashMem(p, &v->pResultRow[i]);
+    }
+  }else if( !v->readOnly ){
+    replayHashInt(p, (u64)db->nChange);
+  }
+}
+
+/*
+** Ensure that array *paArray, which currently has nAlloc entries of sz bytes
+** each, is large enough for nReq entries. Return SQLITE_OK if successful, or
+** SQLITE_NOMEM otherwise.
+*/
+static int replayGrow(
+  sqlite3 *db,
+  void **paArray,
+  int *pnAlloc,
+  int nReq,
+  int sz
+){
+  if( nReq>*pnAlloc ){
+    int nNew = *pnAlloc ? *pnAlloc*2 : 8;
+    void *aNew;
+    while( nNew<nReq ) nNew = nNew*2;
+    aNew = sqlite3DbRealloc(db, *paArray, (u64)nNew*sz);
+    if( aNew==0 ) return SQLITE_NOMEM_BKPT;
+    *paArray = aNew;
+    *pnAlloc = nNew;
+  }
+  return SQLITE_OK;
+}
+
+/*
+** Free an array of nMem values.
+*/
+static void replayFreeMemArray(sqlite3 *db, Mem *aMem, int nMem){
+  int i;
+  for(i=0; i<nMem; i++) sqlite3VdbeMemRelease(&aMem[i]);
+  sqlite3DbFree(db, aMem);
+}
+
+/*
+** Copy value pFrom to uninitialized object pTo. Unlike sqlite3VdbeMemCopy(),
+** the copy never refers to memory belonging to the application.
+*/
+static int replayMemCopy(sqlite3 *db, Mem *pTo, const Mem *pFrom){
+  int rc;
+  memset(pTo, 0, sizeof(Mem));
+  pTo->flags = MEM_Null;
+  pTo->db = db;
+  rc = sqlite3VdbeMemCopy(pTo, pFrom);
+  if( rc==SQLITE_OK
+   && (pTo->flags & (MEM_Str|MEM_Blob))!=0
+   && (pTo->flags & (MEM_Static|MEM_Zero))==MEM_Static
+  ){
+    pTo->flags = (pTo->flags & ~MEM_Static) | MEM_Ephem;
+    rc = sqlite3VdbeMemMakeWriteable(pTo);
+  }
+  return rc;
+}
+
+/*
+** Free the contents of the log, but not the log itself.
+*/
+static void replayClear(sqlite3 *db, ReplayLog *p){
+  int i;
+  ReplaySql *pSql, *pNext;
+  for(i=0; i<p->nRun; i++){
+    ReplayRun *pRun = &p->aRun[i];
+    assert( pRun->pStmt==0 );
+    replayFreeMemArray(db, pRun->aVar, pRun->nVar);
+    sqlite3DbFree(db, pRun->aId);
+  }
+  for(pSql=p->pSql; pSql; pSql=pNext){
+    pNext = pSql->pNext;
+    assert( pSql->pStmt==0 );
+    sqlite3DbFree(db, pSql);
+  }
+  sqlite3DbFree(db, p->aRun);
+  sqlite3DbFree(db, p->aStep);
+  p->aRun = 0;
+  p->aStep = 0;
+  p->pSql = 0;
+  p->nRun = p->nRunAlloc = 0;
+  p->nStep = p->nStepAlloc = 0;
+  p->nByte = 0;
+  p->iCur = -1;
+}
+
+/*
+** Return true if the application has registered a callback that would observe
+** the individual changes made by a transaction, and so would be confused if
+** the changes were made twice.
+*/
+static int replayIsObserved(sqlite3 *db){
+#ifdef SQLITE_ENABLE_PREUPDATE_HOOK
+  if( db->xPreUpdateCallback ) return 1;
+#endif
+  return db->xCommitCallback || db->xRollbackCallback || db->xUpdateCallback;
+}
+
+/*
+** This is called to open a new transaction. Parameter bExplicit is true for a
+** BEGIN CONCURRENT command, or false for an ordinary BEGIN. Return
+** CONCURRENT_OPEN if a CONCURRENT transaction should be opened, or
+** CONCURRENT_NONE otherwise. Start recording if the transaction may be
+** replayed.
+*/
+int sqlite3ReplayBegin(sqlite3 *db, int bExplicit){
+  Btree *pBt = db->aDb[0].pBt;
+  ReplayLog *p;
+
+  assert( db->pReplay==0 );
+  if( (db->flags & SQLITE_Replay)==0
+   || db->nVdbeActive>0
+   || replayIsObserved(db)
+   || (db->openFlags & SQLITE_OPEN_SHAREDCACHE)!=0
+   || sqlite3BtreeGetFilename(pBt)[0]==0
+  ){
+    return bExplicit ? CONCURRENT_OPEN : CONCURRENT_NONE;
+  }
+
+  sqlite3BeginBenignMalloc();
+  p = (ReplayLog*)sqlite3MallocZero(sizeof(ReplayLog));
+  sqlite3EndBenignMalloc();
+  if( p==0 ) return CONCURRENT_NONE;
+  p->iTx = ++db->nReplayTx;
+  p->iCur = -1;
+  p->lastRowid = db->lastRowid;
+  p->nChange = db->nChange;
+  p->nTotalChange = db->nTotalChange;
+  sqlite3FastRandomness(&db->sPrng, sizeof(p->aKey), p->aKey);
+  replayHashInit(p);
+  db->pReplay = p;
+  return CONCURRENT_OPEN;
+}
+
+/*
+** The current transaction has been committed (if bCommit is true) or rolled
+** back (if it is false).
+*/
+void sqlite3ReplayEnd(sqlite3 *db, int bCommit){
+  ReplayLog *p = db->pReplay;
+  if( p==0 || p->eState!=REPLAY_ACTIVE ){
+    sqlite3RowidSeqEnd(db, bCommit);
+    if( p ){
+      replayClear(db, p);
+      sqlite3_free(p);
+      db->pReplay = 0;
+    }
+  }
+}
+
+/*
+** The application has done something that may not be replayed, and which it
+** is too late to prevent. If the transaction does encounter a conflict, then
+** SQLITE_BUSY_SNAPSHOT will be returned.
+*/
+void sqlite3ReplayDisable(sqlite3 *db){
+  ReplayLog *p = db->pReplay;
+  if( p && p->eState==REPLAY_RECORD && db->nVdbeExec==0 ){
+    replayClear(db, p);
+    p->eState = REPLAY_OFF;
+  }
+}
+
+/*
+** There is not enough memory to extend the log. This is not an error, as the
+** transaction may still be committed so long as there is no conflict.
+*/
+static void replayOom(sqlite3 *db){
+  sqlite3OomClear(db);
+  sqlite3ReplayDisable(db);
+}
+
+/*
+** Return the time to be used by the statement about to be executed, or zero
+** if it should use the current time.
+*/
+i64 sqlite3ReplayTime(sqlite3 *db){
+  ReplayLog *p = db->pReplay;
+  return (p->eState==REPLAY_ACTIVE && db->nVdbeExec==1) ? p->iTime : 0;
+}
+
+/*
+** Mix the value of the counter identified by eCounter into the digest.
+*/
+static void replayHashCounter(sqlite3 *db, int eCounter){
+  ReplayLog *p = db->pReplay;
+  if( eCounter==REPLAY_ROWID ){
+    replayHashInt(p, (u64)db->lastRowid);
+  }else{
+    replayHashInt(p, (u64)(db->nTotalChange - p->nTotalChange));
+  }
+}
+
+/*
+** The application has read the last insert rowid or, if bChanges is true, the
+** total number of changes.
+*/
+void sqlite3ReplayObserve(sqlite3 *db, int bChanges){
+  ReplayLog *p = db->pReplay;
+  int eCounter = bChanges ? REPLAY_CHANGES : REPLAY_ROWID;
+  if( p->eState==REPLAY_RECORD && db->nVdbeExec==0 ){
+    if( p->nStep>0 && p->aStep[p->nStep-1].iRun==eCounter ) return;
+    if( replayGrow(db, (void**)&p->aStep, &p->nStepAlloc, p->nStep+1,
+                   sizeof(ReplayStep))
+    ){
+      replayOom(db);
+    }else{
+      ReplayStep *pStep = &p->aStep[p->nStep++];
+      replayHashCounter(db, eCounter);
+      pStep->iRun = eCounter;
+      pStep->nStep = 0;
+      pStep->iTime = 0;
+      pStep->iDigest = replayHashFinal(p);
+      p->nByte += sizeof(ReplayStep);
+    }
+  }
+}
+
+/*
+** Append an entry to ReplayLog.aStep[], or extend the last one.
+*/
+static int replayAddStep(sqlite3 *db, int iRun, u32 nStep, i64 iTime){
+  ReplayLog *p = db->pReplay;
+  ReplayStep *pStep = p->nStep ? &p->aStep[p->nStep-1] : 0;
+  if( pStep==0 || nStep==0 || pStep->nStep==0
+   || pStep->iRun!=iRun || pStep->iTime!=iTime
+  ){
+    int rc = replayGrow(db, (void**)&p->aStep, &p->nStepAlloc, p->nStep+1,
+                        sizeof(ReplayStep));
+    if( rc ) return rc;
+    pStep = &p->aStep[p->nStep++];
+    pStep->iRun = iRun;
+    pStep->nStep = 0;
+    pStep->iTime = iTime;
+    p->nByte += sizeof(ReplayStep);
+  }
+  pStep->nStep += nStep;
+  pStep->iDigest = replayHashFinal(p);
+  return SQLITE_OK;
+}
+
+/*
+** Statement v, which has not run to completion, is being reset.
+*/
+void sqlite3ReplayAbandon(Vdbe *v){
+  sqlite3 *db = v->db;
+  ReplayLog *p = db->pReplay;
+  if( p->eState==REPLAY_RECORD && v->iReplayTx==p->iTx && v->iReplayRun>=0 ){
+    if( replayAddStep(db, v->iReplayRun, 0, 0) ) replayOom(db);
+    v->iReplayRun = -1;
+  }
+}
+
+/*
+** Statement v is about to start running. Add an entry for it to the log.
+*/
+static int replayAddRun(sqlite3 *db, Vdbe *v){
+  ReplayLog *p = db->pReplay;
+  ReplayRun *pRun;
+  int rc = SQLITE_OK;
+  int i;
+
+  if( v->iReplayTx!=p->iTx ){
+    int nSql = sqlite3Strlen30(v->zSql);
+    ReplaySql *pSql;
+    pSql = (ReplaySql*)sqlite3DbMallocRaw(db, SZ_REPLAYSQL(nSql+1));
+    if( pSql==0 ) return SQLITE_NOMEM_BKPT;
+    pSql->pStmt = 0;
+    pSql->prepFlags = v->prepFlags & SQLITE_PREPARE_MASK;
+    memcpy(pSql->zSql, v->zSql, nSql+1);
+    pSql->pNext = p->pSql;
+    p->pSql = pSql;
+    p->nByte += SZ_REPLAYSQL(nSql+1);
+    v->iReplayTx = p->iTx;
+    v->pReplaySql = pSql;
+  }
+
+  rc = replayGrow(db, (void**)&p->aRun, &p->nRunAlloc, p->nRun+1,
+                  sizeof(ReplayRun));
+  if( rc ) return rc;
+  pRun = &p->aRun[p->nRun];
+  memset(pRun, 0, sizeof(ReplayRun));
+  pRun->pSql = v->pReplaySql;
+  pRun->sPrng = db->sPrng;
+  p->nByte += sizeof(ReplayRun);
+  if( v->nVar>0 ){
+    pRun->aVar = (Mem*)sqlite3DbMallocRaw(db, (u64)v->nVar*sizeof(Mem));
+    if( pRun->aVar==0 ) return SQLITE_NOMEM_BKPT;
+    p->nByte += v->nVar*sizeof(Mem);
+    for(i=0; rc==SQLITE_OK && i<v->nVar; i++){
+      rc = replayMemCopy(db, &pRun->aVar[i], &v->aVar[i]);
+      p->nByte += pRun->aVar[i].szMalloc;
+      pRun->nVar++;
+    }
+  }
+  v->iReplayRun = p->nRun++;
+  return rc;
+}
+
+/*
+** Remove the last run from the log.
+*/
+static void replayPopRun(sqlite3 *db){
+  ReplayLog *p = db->pReplay;
+  ReplayRun *pRun = &p->aRun[--p->nRun];
+  replayFreeMemArray(db, pRun->aVar, pRun->nVar);
+  sqlite3DbFree(db, pRun->aId);
+}
+
+/*
+** Return true if statement v may be recorded. A statement that may not be
+** must be run by a transaction that holds the write lock.
+*/
+static int replayIsRecordable(Vdbe *v){
+  int i;
+  if( v->bWriteLock || (v->prepFlags & SQLITE_PREPARE_SAVESQL)==0 ) return 0;
+  for(i=0; i<v->nVar; i++){
+    const int mask = MEM_Null|MEM_Term|MEM_Subtype;
+    if( (v->aVar[i].flags & mask)==mask ) return 0;   /* A bound pointer */
+  }
+  return 1;
+}
+
+/*
+** Prepare statement pRun and bind values to it.
+*/
+static int replayOpenRun(sqlite3 *db, ReplayRun *pRun){
+  int rc = SQLITE_OK;
+  int i;
+  pRun->pStmt = pRun->pSql->pStmt;
+  pRun->pSql->pStmt = 0;
+  pRun->iId = 0;
+  pRun->iIdOff = 0;
+  if( pRun->pStmt==0 ){
+    rc = sqlite3_prepare_v3(db, pRun->pSql->zSql, -1, pRun->pSql->prepFlags,
+                            &pRun->pStmt, 0);
+  }
+  for(i=0; rc==SQLITE_OK && i<pRun->nVar; i++){
+    rc = sqlite3_bind_value(pRun->pStmt, i+1, &pRun->aVar[i]);
+  }
+  db->sPrng = pRun->sPrng;
+  return rc;
+}
+
+/*
+** Finish with the statement belonging to pRun.
+*/
+static void replayCloseRun(ReplayRun *pRun){
+  sqlite3_reset(pRun->pStmt);
+  if( pRun->pSql->pStmt ){
+    sqlite3_finalize(pRun->pStmt);
+  }else{
+    pRun->pSql->pStmt = pRun->pStmt;
+  }
+  pRun->pStmt = 0;
+}
+
+/*
+** Run all recorded statements. Return SQLITE_OK if the application would not
+** be able to tell the difference, or SQLITE_BUSY_SNAPSHOT if it would. In the
+** latter case leave an error message in *pzErr. Any other error code
+** indicates that the statements could not be run.
+*/
+static int replayStatements(sqlite3 *db, char **pzErr){
+  ReplayLog *p = db->pReplay;
+  ReplaySql *pSql;
+  const char *zBad = 0;
+  int rc = SQLITE_OK;
+  int i;
+
+  replayHashInit(p);
+  for(i=0; rc==SQLITE_OK && i<p->nStep; i++){
+    ReplayStep *pStep = &p->aStep[i];
+    if( pStep->iRun<0 ){
+      replayHashCounter(db, pStep->iRun);
+      if( replayHashFinal(p)!=pStep->iDigest ){
+        zBad = pStep->iRun==REPLAY_ROWID ? "last_insert_rowid()"
+                                         : "total_changes()";
+        rc = SQLITE_BUSY_SNAPSHOT;
+      }
+    }else{
+      ReplayRun *pRun = &p->aRun[pStep->iRun];
+      if( pStep->nStep==0 ){
+        if( pRun->pStmt ) replayCloseRun(pRun);
+      }else{
+        int rcStep = SQLITE_ROW;
+        u32 n;
+        p->iCur = pStep->iRun;
+        if( pRun->pStmt==0 ) rc = replayOpenRun(db, pRun);
+        if( rc==SQLITE_OK ){
+          p->iTime = pStep->iTime;
+          for(n=0; n<pStep->nStep && rcStep==SQLITE_ROW; n++){
+            rcStep = sqlite3_step(pRun->pStmt);
+            replayHashStep(db, (Vdbe*)pRun->pStmt, rcStep);
+          }
+          if( n<pStep->nStep || replayHashFinal(p)!=pStep->iDigest ){
+            rc = rcStep;
+          }
+        }
+        if( rc!=SQLITE_OK ){
+          int mrc = rc & 0xff;
+          if( mrc!=SQLITE_NOMEM && mrc!=SQLITE_IOERR && mrc!=SQLITE_FULL
+           && mrc!=SQLITE_CORRUPT && mrc!=SQLITE_INTERRUPT
+          ){
+            rc = SQLITE_BUSY_SNAPSHOT;
+          }
+          zBad = pRun->pSql->zSql;
+        }
+        if( rcStep!=SQLITE_ROW && pRun->pStmt ) replayCloseRun(pRun);
+        p->iCur = -1;
+      }
+    }
+    if( db->autoCommit && rc==SQLITE_OK ){
+      zBad = "ROLLBACK";
+      rc = SQLITE_BUSY_SNAPSHOT;
+    }
+  }
+
+  if( rc==SQLITE_BUSY_SNAPSHOT ){
+    *pzErr = sqlite3_mprintf("transaction conflict: another connection has "
+        "changed the result of: %.200s", zBad);
+  }
+  for(i=0; i<p->nRun; i++){
+    if( p->aRun[i].pStmt ) replayCloseRun(&p->aRun[i]);
+  }
+  for(pSql=p->pSql; pSql; pSql=pSql->pNext){
+    sqlite3_finalize(pSql->pStmt);
+    pSql->pStmt = 0;
+  }
+  return rc;
+}
+
+/*
+** Run SQL statement zSql. Return an extended error code. If an error occurs
+** and pzErr is not NULL, set *pzErr to point to an error message.
+*/
+static int replayExec(sqlite3 *db, const char *zSql, char **pzErr){
+  return sqlite3_exec(db, zSql, 0, 0, pzErr) ? db->errCode : SQLITE_OK;
+}
+
+/*
+** Roll back the current transaction and run it again while holding the write
+** lock. Then, if bCommit is true, commit it.
+**
+** SQLITE_OK is returned if successful. Otherwise:
+**
+**   SQLITE_BUSY:           The write lock could not be obtained. The
+**                          operation may be attempted again.
+**
+**   SQLITE_BUSY_SNAPSHOT:  There is a conflict. The application must ROLLBACK.
+**
+**   Other errors:          As for SQLITE_BUSY_SNAPSHOT, unless the error is
+**                          the result of the COMMIT. In that case the
+**                          transaction is still open.
+**
+** If an error occurs then *pzErr may be set to point to an error message,
+** which the caller must eventually free using sqlite3_free().
+*/
+static int replayTransaction(sqlite3 *db, int bCommit, char **pzErr){
+  ReplayLog *p = db->pReplay;
+  FastPrng sPrng;
+  u8 mTrace = db->mTrace;
+  int rc;
+#ifndef SQLITE_OMIT_AUTHORIZATION
+  sqlite3_xauth xAuth = db->xAuth;
+  db->xAuth = 0;
+#endif
+
+  assert( p->eState==REPLAY_RECORD || p->eState==REPLAY_STALLED );
+  assert( db->nVdbeActive==0 );
+  assert( db->autoCommit==0 );
+  p->eState = REPLAY_ACTIVE;
+  db->mTrace = 0;
+
+  rc = replayExec(db, "ROLLBACK", 0);
+  if( rc==SQLITE_OK ) rc = replayExec(db, "BEGIN IMMEDIATE", pzErr);
+#ifndef SQLITE_OMIT_AUTHORIZATION
+  db->xAuth = xAuth;
+#endif
+  if( rc!=SQLITE_OK ){
+    db->autoCommit = 0;
+    p->eState = REPLAY_STALLED;
+    if( p->nStep==0 ){
+      db->eConcurrent = CONCURRENT_OPEN;
+      p->eState = REPLAY_RECORD;
+    }
+  }else{
+    int bDone = 0;
+    memcpy(&sPrng, &db->sPrng, sizeof(sPrng));
+    db->lastRowid = p->lastRowid;
+    db->nChange = p->nChange;
+    db->nTotalChange = p->nTotalChange;
+    rc = replayStatements(db, pzErr);
+    memcpy(&db->sPrng, &sPrng, sizeof(sPrng));
+    if( rc==SQLITE_OK ){
+      if( bCommit ){
+#ifndef SQLITE_OMIT_AUTHORIZATION
+        db->xAuth = 0;
+#endif
+        rc = replayExec(db, "COMMIT", pzErr);
+#ifndef SQLITE_OMIT_AUTHORIZATION
+        db->xAuth = xAuth;
+#endif
+      }
+      p->eState = REPLAY_LOCKED;
+      bDone = (db->autoCommit!=0);
+      if( bDone ){
+        sqlite3ReplayEnd(db, rc==SQLITE_OK);
+      }else{
+        replayClear(db, p);
+      }
+      if( rc==SQLITE_OK ) db->aReplayStat[bCommit ? 0 : 1]++;
+    }else{
+      if( db->autoCommit==0 ) replayExec(db, "ROLLBACK", 0);
+      sqlite3RowidSeqEnd(db, 0);
+      replayClear(db, p);
+      db->autoCommit = 0;
+      p->eState = REPLAY_FAILED;
+      if( rc==SQLITE_BUSY_SNAPSHOT ) db->aReplayStat[2]++;
+    }
+  }
+  db->mTrace = mTrace;
+  return rc;
+}
+
+/*
+** Append the current row of statement v to the spool. Add the number of bytes
+** used to *pnByte.
+*/
+static int replaySpoolRow(Vdbe *v, ReplaySpool *pSpool, i64 *pnByte){
+  sqlite3 *db = v->db;
+  int rc = SQLITE_OK;
+  int i;
+  if( pSpool->nRow>=pSpool->nAlloc ){
+    int nNew = pSpool->nAlloc ? pSpool->nAlloc*2 : 8;
+    Mem *aNew = (Mem*)sqlite3DbRealloc(db, pSpool->aMem,
+                                       (u64)nNew*pSpool->nCol*sizeof(Mem));
+    if( aNew==0 ) return SQLITE_NOMEM_BKPT;
+    pSpool->aMem = aNew;
+    pSpool->nAlloc = nNew;
+  }
+  for(i=0; i<pSpool->nCol; i++){
+    Mem *pMem = &pSpool->aMem[pSpool->nRow*pSpool->nCol+i];
+    int rc2 = replayMemCopy(db, pMem, &v->pResultRow[i]);
+    if( rc==SQLITE_OK ) rc = rc2;
+    *pnByte += sizeof(Mem) + pMem->szMalloc;
+  }
+  pSpool->nRow++;
+  return rc;
+}
+
+/*
+** Free the spool belonging to statement v, if any.
+*/
+void sqlite3ReplaySpoolFree(Vdbe *v){
+  ReplaySpool *pSpool = v->pReplaySpool;
+  if( pSpool ){
+    replayFreeMemArray(v->db, pSpool->aMem, pSpool->nRow*pSpool->nCol);
+    sqlite3DbFree(v->db, pSpool);
+    v->pReplaySpool = 0;
+  }
+}
+
+/*
+** Statement v has a spool. If there is a row remaining then make it the
+** current row, set *pRc to SQLITE_ROW and return true. Otherwise free the
+** spool. Return true with *pRc set to the final result of the statement if
+** it is finished, or false if it needs to continue running.
+*/
+int sqlite3ReplaySpoolNext(Vdbe *v, int *pRc){
+  ReplaySpool *pSpool = v->pReplaySpool;
+  if( pSpool->iRow<pSpool->nRow ){
+    v->pResultRow = &pSpool->aMem[pSpool->iRow*pSpool->nCol];
+    pSpool->iRow++;
+    v->db->errCode = SQLITE_ROW;
+    *pRc = SQLITE_ROW;
+    return 1;
+  }
+  v->pResultRow = 0;
+  *pRc = pSpool->rc;
+  sqlite3ReplaySpoolFree(v);
+  return v->eVdbeState!=VDBE_RUN_STATE;
+}
+
+/*
+** The transaction is about to be committed or escalated, neither of which is
+** possible while SELECT statements are running. Run each of them to
+** completion, saving the remaining rows for the application to read later.
+**
+** This is a best effort. If it is not possible to finish all statements then
+** some are left running.
+**
+** Parameter pVdbe is the statement about to be run.
+*/
+static void replayDrain(sqlite3 *db, Vdbe *pVdbe, int bCommit){
+  ReplayLog *p = db->pReplay;
+  Vdbe *v;
+  if( db->nVdbeActive==0 || db->nVdbeWrite>0 ) return;
+  p->bDraining = (u8)bCommit;
+  for(v=db->pVdbe; v; v=v->pVNext){
+    ReplaySpool *pSpool;
+    i64 nByte = 0;
+    int rc = SQLITE_ROW;
+    if( v->eVdbeState!=VDBE_RUN_STATE || v->pResultRow==0 ) continue;
+    if( v->iReplayTx!=p->iTx ) continue;  /* Belongs to a virtual table */
+    pSpool = (ReplaySpool*)sqlite3DbMallocZero(db, sizeof(ReplaySpool));
+    if( pSpool==0 ) break;
+    assert( v->pReplaySpool==0 );
+    pSpool->nCol = v->nResColumn;
+    do{
+      rc = replaySpoolRow(v, pSpool, &nByte);
+      if( rc!=SQLITE_OK || nByte>=SQLITE_REPLAY_LIMIT ) break;
+      rc = sqlite3_step((sqlite3_stmt*)v);
+    }while( rc==SQLITE_ROW );
+    pSpool->rc = rc;
+    pSpool->iRow = 1;
+    v->pReplaySpool = pSpool;
+    v->pResultRow = pSpool->aMem;
+  }
+  p->bDraining = 0;
+
+  /* Virtual tables are permitted to leave statements running until xSync */
+  if( db->nVdbeActive>0 && pVdbe ) (void)sqlite3VtabSync(db, pVdbe);
+}
+
+/*
+** Set the result of statement v, which has not been run, to rc.
+*/
+static int replayError(Vdbe *v, int rc, const char *zErr){
+  sqlite3 *db = v->db;
+  sqlite3_reset((sqlite3_stmt*)v);
+  sqlite3ErrorWithMsg(db, rc, zErr ? "%s" : 0, zErr);
+  if( zErr ) v->zErrMsg = sqlite3DbStrDup(db, zErr);
+  v->rc = rc;
+  return rc & db->errMask;
+}
+
+/*
+** Arrange for the current transaction to hold the write lock. Parameter v is
+** the statement that requires this. It may be NULL, in which case the
+** transaction is not escalated if it has a virtual table that is busy.
+*/
+static int replayEscalate(sqlite3 *db, Vdbe *v, char **pzErr){
+  replayDrain(db, v, 0);
+  if( db->nVdbeActive>0 || replayIsObserved(db) ){
+    sqlite3ReplayDisable(db);
+    return SQLITE_OK;
+  }
+  return replayTransaction(db, 0, pzErr);
+}
+
+/*
+** Return true if a transaction of type eTxn or greater is open on any
+** database file.
+*/
+static int replayHasTxn(sqlite3 *db, int eTxn){
+  int i;
+  for(i=0; i<db->nDb; i++){
+    if( i!=1 && db->aDb[i].pBt && sqlite3BtreeTxnState(db->aDb[i].pBt)>=eTxn ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/*
+** The application is about to use an interface that accesses the content of
+** the database other than by running an SQL statement. Parameter bWrite is
+** true if it might modify the database.
+*/
+int sqlite3ReplayDirectAccess(sqlite3 *db, int bWrite){
+  int rc = SQLITE_OK;
+  ReplayLog *p = db->pReplay;
+  if( p && db->nVdbeExec==0 ){
+    char *zErr = 0;
+    if( p->eState==REPLAY_FAILED ){
+      rc = SQLITE_BUSY_SNAPSHOT;
+    }else if( p->eState==REPLAY_STALLED
+     || (p->eState==REPLAY_RECORD
+         && (bWrite || replayHasTxn(db, SQLITE_TXN_WRITE)))
+    ){
+      rc = replayEscalate(db, 0, &zErr);
+    }else{
+      sqlite3ReplayDisable(db);
+    }
+    if( rc ) sqlite3ErrorWithMsg(db, rc, zErr ? "%s" : 0, zErr);
+    sqlite3_free(zErr);
+  }
+  return rc;
+}
+
+/*
+** Return true if the log, along with those modified pages that may not be
+** written to disk until the transaction is committed, is too large.
+*/
+static int replayIsTooLarge(sqlite3 *db){
+  i64 nByte = db->pReplay->nByte;
+  int i;
+  for(i=0; i<db->nDb; i++){
+    if( i!=1 && db->aDb[i].pBt ){
+      nByte += sqlite3PagerOverflow(sqlite3BtreePager(db->aDb[i].pBt));
+    }
+  }
+  return nByte>SQLITE_REPLAY_LIMIT;
+}
+
+/*
+** Statement v is a COMMIT.
+*/
+static int replayCommit(sqlite3 *db, Vdbe *v){
+  ReplayLog *p = db->pReplay;
+  int rc = SQLITE_BUSY;
+  int bReplay = (p->eState==REPLAY_STALLED);
+  if( !bReplay ){
+    replayDrain(db, v, 1);
+    rc = sqlite3VdbeStep(v);
+    bReplay = (rc & 0xff)==SQLITE_BUSY
+           && v->rc==SQLITE_BUSY_SNAPSHOT
+           && p->eState==REPLAY_RECORD
+           && !replayIsObserved(db);
+  }
+  if( bReplay ){
+    char *zErr = 0;
+    sqlite3_reset((sqlite3_stmt*)v);
+    assert( db->nVdbeActive==0 );
+    rc = replayTransaction(db, 1, &zErr);
+    if( rc==SQLITE_OK ){
+      sqlite3Error(db, SQLITE_OK);
+      db->errCode = SQLITE_DONE;
+      rc = SQLITE_DONE;
+    }else{
+      rc = replayError(v, rc, zErr);
+    }
+    sqlite3_free(zErr);
+  }
+  return rc;
+}
+
+/*
+** This is called in place of sqlite3VdbeStep() for statements run by the
+** application (not those run by SQLite itself while executing some other
+** statement) if db->pReplay is not NULL.
+*/
+int sqlite3ReplayStep(Vdbe *v){
+  sqlite3 *db = v->db;
+  ReplayLog *p = db->pReplay;
+  int bReadTxn;
+  int rc = SQLITE_OK;
+  char *zErr = 0;
+
+  if( p->eState==REPLAY_ACTIVE || db->init.busy || v->pReplaySpool ){
+    return sqlite3VdbeStep(v);
+  }
+  if( v->eTxnCtrl==VDBE_TXN_ROLLBACK || v->eTxnCtrl==VDBE_TXN_BEGIN ){
+    return sqlite3VdbeStep(v);
+  }
+  if( p->eState==REPLAY_FAILED ){
+    return replayError(v, SQLITE_BUSY_SNAPSHOT,
+        "transaction conflict: ROLLBACK is required");
+  }
+  if( v->eTxnCtrl==VDBE_TXN_COMMIT && p->eState!=REPLAY_LOCKED ){
+    return replayCommit(db, v);
+  }
+  if( p->eState==REPLAY_LOCKED || p->bDraining ){
+    return sqlite3VdbeStep(v);
+  }
+  if( p->eState==REPLAY_OFF ){
+    v->iReplayTx = p->iTx;
+    v->iReplayRun = -1;
+    return sqlite3VdbeStep(v);
+  }
+
+  bReadTxn = replayHasTxn(db, SQLITE_TXN_READ);
+  if( v->eVdbeState!=VDBE_RUN_STATE ){
+    int bEscalate = 0;
+    if( p->eState==REPLAY_STALLED || !replayIsRecordable(v) ){
+      bEscalate = 1;
+    }else if( replayIsTooLarge(db) ){
+      if( replayHasTxn(db, SQLITE_TXN_WRITE) ){
+        bEscalate = 1;
+      }else{
+        sqlite3ReplayDisable(db);
+        return sqlite3ReplayStep(v);
+      }
+    }
+    if( bEscalate ){
+      sqlite3_reset((sqlite3_stmt*)v);
+      rc = replayEscalate(db, v, &zErr);
+      rc = rc ? replayError(v, rc, zErr) : sqlite3VdbeStep(v);
+      sqlite3_free(zErr);
+      return rc;
+    }
+    if( v->eVdbeState==VDBE_HALT_STATE ) sqlite3_reset((sqlite3_stmt*)v);
+    if( replayAddRun(db, v) ){
+      replayOom(db);
+      return sqlite3ReplayStep(v);
+    }
+  }
+
+  p->iCur = v->iReplayRun;
+  rc = sqlite3VdbeStep(v);
+  if( db->pReplay!=p ) return rc;
+  p->iCur = -1;
+  if( p->eState!=REPLAY_RECORD ) return rc;
+
+  if( (rc & 0xff)==SQLITE_BUSY && bReadTxn && v->readOnly==0
+   && v->iReplayRun==p->nRun-1
+  ){
+    /* This statement was unable to upgrade the read transaction to a write
+    ** transaction, and no amount of waiting will change that. */
+    replayPopRun(db);
+    v->iReplayRun = -1;
+    sqlite3_reset((sqlite3_stmt*)v);
+    rc = replayEscalate(db, v, &zErr);
+    rc = rc ? replayError(v, rc, zErr) : sqlite3VdbeStep(v);
+    sqlite3_free(zErr);
+    return rc;
+  }
+
+  replayHashStep(db, v, rc);
+  if( replayAddStep(db, v->iReplayRun, 1, v->iCurrentTime) ){
+    replayOom(db);
+  }
+  if( rc!=SQLITE_ROW ) v->iReplayRun = -1;
+  return rc;
+}
+
+/**************************************************************************
+** Rowid allocation.
+**
+** The "<database>-ids" file is an array of ROWID_NSLOT RowidSlot structures.
+** The slot used by a table is determined by its root page number. If two
+** tables that are in use at the same time map to the same slot, the only
+** consequence is that there are gaps in the sequence of rowids.
+**
+** All connections hold a SHARED lock on the file. A RESERVED lock is held
+** for the short time it takes to read and update a slot. The last connection
+** to close deletes the file. Because all users are on the same host, all
+** values are stored in the native byte order.
+*/
+struct RowidSlot {
+  u32 iRoot;                      /* Root page of table */
+  u32 nOpen;                      /* Open CONCURRENT transactions using slot */
+  u32 iChange;                    /* Slot may be ignored from this commit on */
+  u32 unused;                     /* Padding */
+  i64 iNext;                      /* Next unassigned rowid */
+};
+#define ROWID_NSLOT 1024
+
+/*
+** A range of rowids reserved by the current transaction.
+*/
+struct RowidRange {
+  Pgno iRoot;                     /* Root page of table */
+  u8 bOpen;                       /* True if included in RowidSlot.nOpen */
+  int nBatch;                     /* Rowids obtained by last request */
+  i64 iBase;                      /* Next rowid according to initial snapshot */
+  i64 iFirst;                     /* First reserved rowid */
+  i64 iEnd;                       /* One more than the last reserved rowid */
+  i64 iUnused;                    /* One more than the largest rowid used */
+};
+
+/*
+** Rowid allocation state for a single database file.
+*/
+struct RowidSeq {
+  sqlite3_file *fd;               /* The "-ids" file. NULL if unavailable */
+  const char *zFile;              /* Name of file */
+  int nRange, nRangeAlloc;        /* Used and allocated size of aRange[] */
+  RowidRange *aRange;             /* One entry for each table */
+};
+
+/* The largest number of rowids reserved by a single request */
+#define ROWID_MXBATCH 1024
+
+/* Return the offset of the slot used by table iRoot */
+#define ROWID_OFFSET(iRoot) ((i64)((iRoot)%ROWID_NSLOT)*(i64)sizeof(RowidSlot))
+
+/*
+** Obtain a lock of type eLock on the "-ids" file. All locks other than SHARED
+** are held for a very short time only, so if the lock is not available then
+** wait for it.
+*/
+static int rowidLock(sqlite3 *db, sqlite3_file *fd, int eLock){
+  int nTry = 0;
+  int rc;
+  while( (rc = sqlite3OsLock(fd, eLock))==SQLITE_BUSY && nTry++<1000 ){
+    sqlite3OsSleep(db->pVfs, 20);
+  }
+  return rc;
+}
+
+/*
+** Lock the "-ids" file and read the slot for table iRoot. Return true if
+** successful. If so, the caller must call rowidSlotRelease().
+*/
+static int rowidSlotAcquire(
+  sqlite3 *db,
+  RowidSeq *pSeq,
+  Pgno iRoot,
+  RowidSlot *pSlot
+){
+  int rc = rowidLock(db, pSeq->fd, RESERVED_LOCK);
+  if( rc!=SQLITE_OK ) return 0;
+  rc = sqlite3OsRead(pSeq->fd, pSlot, sizeof(*pSlot), ROWID_OFFSET(iRoot));
+  if( rc!=SQLITE_OK && rc!=SQLITE_IOERR_SHORT_READ ){
+    sqlite3OsUnlock(pSeq->fd, SHARED_LOCK);
+    return 0;
+  }
+  return 1;
+}
+
+/*
+** Write slot pSlot to the file and release the lock.
+*/
+static int rowidSlotRelease(RowidSeq *pSeq, Pgno iRoot, RowidSlot *pSlot){
+  int rc;
+  rc = sqlite3OsWrite(pSeq->fd, pSlot, sizeof(*pSlot), ROWID_OFFSET(iRoot));
+  sqlite3OsUnlock(pSeq->fd, SHARED_LOCK);
+  return rc==SQLITE_OK;
+}
+
+/*
+** File fd is a newly opened "-ids" file. Obtain a SHARED lock on it. If there
+** are no other users, delete any content left behind by a process that did
+** not exit cleanly.
+*/
+static int rowidSeqInit(sqlite3 *db, sqlite3_file *fd){
+  int rc = rowidLock(db, fd, SHARED_LOCK);
+  if( rc==SQLITE_OK && sqlite3OsLock(fd, RESERVED_LOCK)==SQLITE_OK ){
+    if( sqlite3OsLock(fd, EXCLUSIVE_LOCK)==SQLITE_OK ){
+      rc = sqlite3OsTruncate(fd, 0);
+    }
+    sqlite3OsUnlock(fd, SHARED_LOCK);
+  }
+  return rc;
+}
+
+/*
+** Open the "-ids" file for database iDb, if this has not already been
+** attempted. Return NULL if the file is not available.
+*/
+static RowidSeq *rowidSeqOpen(sqlite3 *db, int iDb){
+  Db *pDb = &db->aDb[iDb];
+  RowidSeq *pSeq = pDb->pRowidSeq;
+  if( pSeq==0 ){
+    const char *zDb = sqlite3BtreeGetFilename(pDb->pBt);
+    sqlite3_vfs *pVfs = sqlite3PagerVfs(sqlite3BtreePager(pDb->pBt));
+    char *zName;
+    sqlite3BeginBenignMalloc();
+    zName = sqlite3_mprintf("%s-ids", zDb);
+    pSeq = (RowidSeq*)sqlite3DbMallocZero(db, sizeof(RowidSeq));
+    if( pSeq && zName ){
+      const int flags = SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE
+                      | SQLITE_OPEN_MAIN_DB;
+      pSeq->zFile = sqlite3_create_filename(zName, "", "", 0, 0);
+      if( pSeq->zFile
+       && sqlite3OsOpenMalloc(pVfs, pSeq->zFile, &pSeq->fd, flags, 0)
+            ==SQLITE_OK
+       && rowidSeqInit(db, pSeq->fd)!=SQLITE_OK
+      ){
+        sqlite3OsCloseFree(pSeq->fd);
+        pSeq->fd = 0;
+      }
+    }
+    sqlite3_free(zName);
+    sqlite3EndBenignMalloc();
+    pDb->pRowidSeq = pSeq;
+  }
+  return (pSeq && pSeq->fd) ? pSeq : 0;
+}
+
+/*
+** Close the "-ids" file belonging to pDb. Delete it if there are no other
+** users.
+*/
+void sqlite3RowidSeqClose(sqlite3 *db, Db *pDb){
+  RowidSeq *pSeq = pDb->pRowidSeq;
+  if( pSeq ){
+    assert( pSeq->nRange==0 );
+    if( pSeq->fd ){
+      int bLast = sqlite3OsLock(pSeq->fd, RESERVED_LOCK)==SQLITE_OK
+               && sqlite3OsLock(pSeq->fd, EXCLUSIVE_LOCK)==SQLITE_OK;
+      if( bLast ){
+        sqlite3OsDelete(sqlite3PagerVfs(sqlite3BtreePager(pDb->pBt)),
+                        pSeq->zFile, 0);
+      }
+      sqlite3OsUnlock(pSeq->fd, NO_LOCK);
+      sqlite3OsCloseFree(pSeq->fd);
+    }
+    sqlite3_free_filename(pSeq->zFile);
+    sqlite3DbFree(db, pSeq->aRange);
+    sqlite3DbFree(db, pSeq);
+    pDb->pRowidSeq = 0;
+  }
+}
+
+/*
+** The current transaction has ended. Return any unused rowids.
+*/
+void sqlite3RowidSeqEnd(sqlite3 *db, int bCommit){
+  int iDb;
+  for(iDb=0; iDb<db->nDb; iDb++){
+    RowidSeq *pSeq = db->aDb[iDb].pRowidSeq;
+    int i;
+    if( pSeq==0 || pSeq->nRange==0 ) continue;
+    for(i=0; i<pSeq->nRange; i++){
+      RowidRange *pRange = &pSeq->aRange[i];
+      RowidSlot slot;
+      if( (pRange->bOpen || !bCommit)
+       && rowidSlotAcquire(db, pSeq, pRange->iRoot, &slot)
+      ){
+        if( pRange->bOpen && slot.nOpen>0 ) slot.nOpen--;
+        if( slot.iNext==pRange->iEnd ){
+          slot.iNext = bCommit ? pRange->iUnused : pRange->iFirst;
+        }
+        if( bCommit ){
+          u32 iChange;
+          iChange = sqlite3PagerWalChange(sqlite3BtreePager(db->aDb[iDb].pBt));
+          if( (int)(iChange - slot.iChange)>0 ) slot.iChange = iChange;
+        }
+        rowidSlotRelease(pSeq, pRange->iRoot, &slot);
+      }
+    }
+    pSeq->nRange = 0;
+  }
+}
+
+/*
+** Reserve a range of rowids for table iRoot of database iDb. None may be
+** smaller than iMin. Return NULL if this is not possible.
+*/
+static RowidRange *rowidReserve(sqlite3 *db, int iDb, Pgno iRoot, i64 iMin){
+  RowidSeq *pSeq;
+  RowidRange *pRange = 0;
+  RowidSlot slot;
+  u32 iChange;
+  int i;
+  int nBatch;
+  i64 iFirst;
+
+  pSeq = rowidSeqOpen(db, iDb);
+  if( pSeq==0 ) return 0;
+  for(i=0; i<pSeq->nRange; i++){
+    if( pSeq->aRange[i].iRoot==iRoot ){
+      pRange = &pSeq->aRange[i];
+      if( iMin<pRange->iEnd ) return pRange;
+      break;
+    }
+  }
+  nBatch = pRange ? MIN(pRange->nBatch*2, ROWID_MXBATCH) : 1;
+  if( iMin>LARGEST_INT64-2*ROWID_MXBATCH ) return 0;
+  if( pRange==0 && replayGrow(db, (void**)&pSeq->aRange, &pSeq->nRangeAlloc,
+                              pSeq->nRange+1, sizeof(RowidRange))
+  ){
+    return 0;
+  }
+
+  if( !rowidSlotAcquire(db, pSeq, iRoot, &slot) ) return 0;
+  iChange = sqlite3PagerWalChange(sqlite3BtreePager(db->aDb[iDb].pBt));
+  if( slot.nOpen==0
+   && (slot.iRoot!=iRoot || (int)(slot.iChange - iChange)<=0)
+  ){
+    /* All transactions that used this slot are part of the current snapshot */
+    slot.iRoot = iRoot;
+    slot.iNext = 0;
+    slot.iChange = iChange;
+  }
+  iFirst = MAX(iMin, slot.iNext);
+  if( iFirst>LARGEST_INT64-2*ROWID_MXBATCH ){
+    sqlite3OsUnlock(pSeq->fd, SHARED_LOCK);
+    return 0;
+  }
+  slot.iNext = iFirst + nBatch;
+  if( db->eConcurrent ){
+    if( pRange==0 || pRange->bOpen==0 ) slot.nOpen++;
+  }else if( (int)(iChange + 1 - slot.iChange)>0 ){
+    /* This connection holds the write lock, so its commit will be next */
+    slot.iChange = iChange + 1;
+  }
+  if( !rowidSlotRelease(pSeq, iRoot, &slot) ) return 0;
+
+  if( pRange==0 ){
+    pRange = &pSeq->aRange[pSeq->nRange++];
+    memset(pRange, 0, sizeof(RowidRange));
+    pRange->iRoot = iRoot;
+    pRange->iBase = iMin;
+    pRange->iFirst = pRange->iUnused = iFirst;
+  }else if( pRange->iEnd!=iFirst ){
+    pRange->iFirst = pRange->iUnused = iFirst;
+  }
+  if( db->eConcurrent ) pRange->bOpen = 1;
+  pRange->iEnd = iFirst + nBatch;
+  pRange->nBatch = nBatch;
+  return pRange;
+}
+
+/*
+** Select a rowid for a new row in the table that cursor pC is open on. On
+** entry, *piRowid is one more than the largest rowid in the table (or that has
+** ever been in the table, for AUTOINCREMENT tables). If another connection is
+** using that rowid then set *piRowid to a different value.
+*/
+int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
+  ReplayLog *p = db->pReplay;
+  ReplayRun *pRun = (p && p->iCur>=0) ? &p->aRun[p->iCur] : 0;
+  RowidRange *pRange;
+  int iDb = pC->iDb;
+  i64 iNew = *piRowid;
+
+  if( iDb<0 || iDb==1 || pC->isEphemeral || pC->pgnoRoot<=1
+   || (db->mDbFlags & DBFLAG_Vacuum)!=0
+   || !sqlite3PagerIsWal(sqlite3BtreePager(db->aDb[iDb].pBt))
+  ){
+    return SQLITE_OK;
+  }
+
+  if( pRun && p->eState==REPLAY_ACTIVE && pRun->iId<pRun->nId ){
+    ReplayRowid *pId = &pRun->aId[pRun->iId];
+    i64 iOld = pId->iFirst + pRun->iIdOff;
+    if( ++pRun->iIdOff>=pId->nRowid ){
+      pRun->iId++;
+      pRun->iIdOff = 0;
+    }
+    if( pId->iRoot==pC->pgnoRoot ){
+      int res = 1;
+      if( iOld<iNew ){
+        int rc = sqlite3BtreeTableMoveto(pC->uc.pCursor, iOld, 0, &res);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+      if( res!=0 ){
+        *piRowid = iOld;
+        return SQLITE_OK;
+      }
+    }
+  }
+
+  pRange = rowidReserve(db, iDb, pC->pgnoRoot, iNew);
+  if( pRange && iNew>=pRange->iBase ){
+    /* If iNew is less than iBase then it belongs to a row that has been
+    ** deleted by this transaction, and so it is not in use elsewhere. */
+    iNew = MAX(iNew, pRange->iFirst);
+    if( iNew>=pRange->iUnused ) pRange->iUnused = iNew+1;
+    *piRowid = iNew;
+  }
+
+  if( pRun && p->eState==REPLAY_RECORD ){
+    ReplayRowid *pId = pRun->nId ? &pRun->aId[pRun->nId-1] : 0;
+    if( pId && pId->iRoot==pC->pgnoRoot && pId->iFirst+pId->nRowid==iNew ){
+      pId->nRowid++;
+    }else{
+      if( replayGrow(db, (void**)&pRun->aId, &pRun->nIdAlloc, pRun->nId+1,
+                     sizeof(ReplayRowid))
+      ){
+        return SQLITE_NOMEM_BKPT;
+      }
+      pId = &pRun->aId[pRun->nId++];
+      pId->iRoot = pC->pgnoRoot;
+      pId->nRowid = 1;
+      pId->iFirst = iNew;
+      p->nByte += sizeof(ReplayRowid);
+    }
+  }
+  return SQLITE_OK;
+}
+
+#endif /* SQLITE_OMIT_CONCURRENT */

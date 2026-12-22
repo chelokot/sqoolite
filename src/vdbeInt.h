@@ -508,6 +508,8 @@ struct Vdbe {
   bft readOnly:1;         /* True for statements that do not write */
   bft bIsReader:1;        /* True for statements that read */
   bft haveEqpOps:1;       /* Bytecode supports EXPLAIN QUERY PLAN */
+  bft bWriteLock:1;       /* May not be run by a CONCURRENT transaction */
+  bft eTxnCtrl:2;         /* One of the VDBE_TXN_* values */
   yDbMask btreeMask;      /* Bitmask of db->aDb[] entries referenced */
   yDbMask lockMask;       /* Subset of btreeMask that requires a lock */
   u32 aCounter[9];        /* Counters used by sqlite3_stmt_status() */
@@ -529,6 +531,12 @@ struct Vdbe {
   int nScan;              /* Entries in aScan[] */
   ScanStatus *aScan;      /* Scan definitions for sqlite3_stmt_scanstatus() */
 #endif
+#ifndef SQLITE_OMIT_CONCURRENT
+  u32 iReplayTx;          /* Transaction that most recently ran this */
+  int iReplayRun;         /* Current run within iReplayTx, or -1 */
+  struct ReplaySql *pReplaySql;      /* SQL text object within iReplayTx */
+  struct ReplaySpool *pReplaySpool;  /* Rows read ahead by COMMIT */
+#endif
 };
 
 /*
@@ -538,6 +546,14 @@ struct Vdbe {
 #define VDBE_READY_STATE    1   /* Ready to run but not yet started */
 #define VDBE_RUN_STATE      2   /* Run in progress */
 #define VDBE_HALT_STATE     3   /* Finished.  Need reset() or finalize() */
+
+/*
+** The following are allowed values for Vdbe.eTxnCtrl
+*/
+#define VDBE_TXN_NONE       0   /* Not a transaction control statement */
+#define VDBE_TXN_BEGIN      1   /* BEGIN */
+#define VDBE_TXN_COMMIT     2   /* COMMIT */
+#define VDBE_TXN_ROLLBACK   3   /* ROLLBACK */
 
 /*
 ** Structure used to store the context required by the
@@ -626,6 +642,14 @@ int sqlite2BtreeKeyCompare(BtCursor *, const void *, int, int, int *);
 int sqlite3VdbeIdxKeyCompare(sqlite3*,VdbeCursor*,UnpackedRecord*,int*);
 int sqlite3VdbeIdxRowid(sqlite3*, BtCursor*, i64*);
 int sqlite3VdbeExec(Vdbe*);
+int sqlite3VdbeStep(Vdbe*);
+#ifndef SQLITE_OMIT_CONCURRENT
+int sqlite3ReplayStep(Vdbe*);
+void sqlite3ReplayAbandon(Vdbe*);
+int sqlite3ReplaySpoolNext(Vdbe*, int*);
+void sqlite3ReplaySpoolFree(Vdbe*);
+int sqlite3ReplayNewRowid(sqlite3*, VdbeCursor*, i64*);
+#endif
 #if !defined(SQLITE_OMIT_EXPLAIN) || defined(SQLITE_ENABLE_BYTECODE_VTAB)
 int sqlite3VdbeNextOpcode(Vdbe*,Mem*,int,int*,int*,Op**);
 char *sqlite3VdbeDisplayP4(sqlite3*,Op*);

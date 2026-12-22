@@ -1296,7 +1296,7 @@ LIBOBJS0 = vdbe.lo parse.lo alter.lo analyze.lo attach.lo auth.lo \
          mutex.lo mutex_noop.lo mutex_unix.lo mutex_w32.lo \
          notify.lo opcodes.lo os.lo os_kv.lo os_unix.lo os_win.lo \
          pager.lo pcache.lo pcache1.lo pragma.lo prepare.lo printf.lo \
-         random.lo resolve.lo rowset.lo rtree.lo \
+         random.lo replay.lo resolve.lo rowset.lo rtree.lo \
          sqlite3session.lo select.lo sqlite3rbu.lo status.lo stmt.lo \
          table.lo threads.lo tokenize.lo treeview.lo trigger.lo \
          update.lo upsert.lo util.lo vacuum.lo \
@@ -1390,6 +1390,7 @@ SRC01 = \
   $(TOP)\src\prepare.c \
   $(TOP)\src\printf.c \
   $(TOP)\src\random.c \
+  $(TOP)\src\replay.c \
   $(TOP)\src\resolve.c \
   $(TOP)\src\rowset.c \
   $(TOP)\src\select.c \
@@ -2194,6 +2195,9 @@ printf.lo:	$(TOP)\src\printf.c $(HDR)
 
 random.lo:	$(TOP)\src\random.c $(HDR)
 	$(LTCOMPILE) $(CORE_COMPILE_OPTS) -c $(TOP)\src\random.c
+
+replay.lo:	$(TOP)\src\replay.c $(HDR)
+	$(LTCOMPILE) $(CORE_COMPILE_OPTS) -c $(TOP)\src\replay.c
 
 resolve.lo:	$(TOP)\src\resolve.c $(HDR)
 	$(LTCOMPILE) $(CORE_COMPILE_OPTS) -c $(TOP)\src\resolve.c

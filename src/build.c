@@ -2156,6 +2156,7 @@ void sqlite3ChangeCookie(Parse *pParse, int iDb){
   assert( sqlite3SchemaMutexHeld(db, iDb, 0) );
   sqlite3VdbeAddOp3(v, OP_SetCookie, iDb, BTREE_SCHEMA_VERSION,
                    (int)(1+(unsigned)db->aDb[iDb].pSchema->schema_cookie));
+  if( iDb!=1 ) sqlite3VdbeNeedWriteLock(v);
 }
 
 /*
@@ -5427,7 +5428,8 @@ void sqlite3BeginTransaction(Parse *pParse, int type){
       sqlite3VdbeUsesBtree(v, i);
     }
   }
-  sqlite3VdbeAddOp3(v, OP_AutoCommit, 0, 0, (type==TK_CONCURRENT));
+  sqlite3VdbeAddOp3(v, OP_AutoCommit, 0, 0,
+                    type==TK_CONCURRENT ? 1 : type==TK_DEFERRED ? 2 : 0);
 }
 
 /*

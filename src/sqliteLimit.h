@@ -162,6 +162,37 @@
 #endif
 
 /*
+** If this is non-zero then new databases use "PRAGMA journal_mode=WAL",
+** unless some other mode has been configured by the application.
+*/
+#ifndef SQLITE_DEFAULT_WAL
+# define SQLITE_DEFAULT_WAL 1
+#endif
+
+/*
+** The initial "PRAGMA replay" setting. If it is on, then an ordinary BEGIN
+** does not take any lock until the transaction is committed. See replay.c.
+*/
+#ifndef SQLITE_DEFAULT_REPLAY
+# define SQLITE_DEFAULT_REPLAY 1
+#endif
+
+/*
+** The initial "PRAGMA busy_timeout" setting, in milliseconds.
+*/
+#ifndef SQLITE_DEFAULT_BUSY_TIMEOUT
+# define SQLITE_DEFAULT_BUSY_TIMEOUT 5000
+#endif
+
+/*
+** The longest time, in microseconds, that the built-in busy handler sleeps
+** before checking whether or not a lock has become available.
+*/
+#ifndef SQLITE_BUSY_MXDELAY
+# define SQLITE_BUSY_MXDELAY 1000
+#endif
+
+/*
 ** The default number of frames to accumulate in the log file before
 ** checkpointing the database in WAL mode.
 */

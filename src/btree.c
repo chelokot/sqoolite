@@ -3787,6 +3787,30 @@ static void unlockBtreeIfUnused(BtShared *pBt){
 }
 
 /*
+** Return the file format version for a new database: 2 if it should use WAL
+** mode, or 1 otherwise.
+*/
+static u8 newDatabaseVersion(BtShared *pBt){
+#if SQLITE_DEFAULT_WAL && !defined(SQLITE_OMIT_WAL)
+  if( (pBt->btsFlags & BTS_NO_DFLT_WAL)==0
+   && (pBt->db->mDbFlags & DBFLAG_Vacuum)==0
+   && sqlite3PagerFilename(pBt->pPager, 1)[0]!=0
+   && sqlite3PagerWalSupported(pBt->pPager)
+  ){
+    return 2;
+  }
+#endif
+  return 1;
+}
+
+/*
+** The application has explicitly selected a journal mode other than WAL.
+*/
+void sqlite3BtreeNoDefaultWal(Btree *p){
+  p->pBt->btsFlags |= BTS_NO_DFLT_WAL;
+}
+
+/*
 ** If pBt points to an empty file then convert that empty file
 ** into a new empty database by initializing the first page of
 ** the database.
@@ -3809,8 +3833,7 @@ static int newDatabase(BtShared *pBt){
   assert( sizeof(zMagicHeader)==16 );
   data[16] = (u8)((pBt->pageSize>>8)&0xff);
   data[17] = (u8)((pBt->pageSize>>16)&0xff);
-  data[18] = 1;
-  data[19] = 1;
+  data[18] = data[19] = newDatabaseVersion(pBt);
   assert( pBt->usableSize<=pBt->pageSize && pBt->usableSize+255>=pBt->pageSize);
   data[20] = (u8)(pBt->pageSize - pBt->usableSize);
   data[21] = 64;

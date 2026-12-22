@@ -1,0 +1,659 @@
+# 2026-12-22
+#
+# The author disclaims copyright to this source code.  In place of
+# a legal notice, here is a blessing:
+#
+#    May you do good and not evil.
+#    May you find forgiveness for yourself and forgive others.
+#    May you share freely, never taking more than you give.
+#
+#***********************************************************************
+#
+# Tests for transaction replay ("PRAGMA replay = ON").
+#
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+source $testdir/lock_common.tcl
+set ::testprefix replay
+
+ifcapable !concurrent { finish_test ; return }
+
+# Create a new database and open two connections to it, [db] and [db2], both
+# of which have replay enabled. Run $sql to initialize the database.
+#
+proc replay_reset {sql {mode wal}} {
+  catch { db2 close }
+  reset_db
+  sqlite3 db2 test.db
+  db eval "PRAGMA journal_mode = $mode"
+  foreach d {db db2} {
+    $d eval { PRAGMA replay = ON }
+    $d timeout 0
+  }
+  db eval $sql
+  db2 eval { SELECT count(*) FROM sqlite_schema }
+}
+
+# Return the number of transactions replayed, escalated and failed.
+#
+proc replay_stats {{d db}} { $d eval { PRAGMA replay_stats } }
+
+proc do_replay_stats_test {tn list} {
+  uplevel [list do_test $tn [list replay_stats] [list {*}$list]]
+}
+
+#-------------------------------------------------------------------------
+# A transaction that reads and then writes, while another connection writes
+# to a different row of the same page.
+#
+foreach {tn begin} { 1 BEGIN 2 "BEGIN DEFERRED" 3 "BEGIN CONCURRENT" } {
+  replay_reset {
+    CREATE TABLE acc(id INTEGER PRIMARY KEY, bal);
+    INSERT INTO acc VALUES(1, 100), (2, 200), (3, 300);
+  }
+  do_test 1.$tn.1 {
+    execsql $begin
+    execsql { SELECT bal FROM acc WHERE id=1 }
+  } {100}
+  do_execsql_test -db db2 1.$tn.2 { UPDATE acc SET bal=bal+7 WHERE id=2 }
+  do_execsql_test 1.$tn.3 {
+    UPDATE acc SET bal=150 WHERE id=1;
+    COMMIT;
+    SELECT * FROM acc;
+  } {1 150 2 207 3 300}
+  do_replay_stats_test 1.$tn.4 {1 0 0}
+  do_execsql_test -db db2 1.$tn.5 { SELECT * FROM acc } {1 150 2 207 3 300}
+}
+
+# Neither connection ever blocks the other, no matter how long a transaction
+# remains open.
+#
+replay_reset {
+  CREATE TABLE t1(a INTEGER PRIMARY KEY, b);
+  INSERT INTO t1 VALUES(1, 'one');
+}
+do_execsql_test 1.10 { BEGIN; UPDATE t1 SET b='stuck' WHERE a=1; }
+do_execsql_test -db db2 1.11 {
+  BEGIN;
+    INSERT INTO t1 VALUES(2, 'two');
+  COMMIT;
+  INSERT INTO t1 VALUES(3, 'three');
+}
+do_execsql_test 1.12 { COMMIT; SELECT * FROM t1 } {1 stuck 2 two 3 three}
+
+#-------------------------------------------------------------------------
+# If the application would have observed something different then the
+# transaction must fail, and none of its changes may be committed.
+#
+foreach {tn read} {
+  1 { SELECT n FROM cnt }
+  2 { SELECT count(*) FROM log }
+  3 { SELECT x FROM log WHERE x>5 }
+  4 { UPDATE cnt SET m=1 WHERE n=0 }
+  5 { INSERT INTO log VALUES(10) ON CONFLICT DO NOTHING }
+  6 { UPDATE cnt SET m=1 RETURNING n }
+} {
+  replay_reset {
+    CREATE TABLE cnt(n, m);
+    CREATE TABLE log(x UNIQUE);
+    INSERT INTO cnt VALUES(0, 0);
+    INSERT INTO log VALUES(1);
+  }
+  do_test 2.$tn.1 {
+    execsql BEGIN
+    execsql $read
+    execsql { INSERT INTO log VALUES(77) }
+    execsql { UPDATE cnt SET n=5; INSERT INTO log VALUES(10) } db2
+    catchsql { COMMIT }
+  } {/1 {transaction conflict: .*}/}
+  do_test 2.$tn.2 { sqlite3_extended_errcode db } SQLITE_BUSY_SNAPSHOT
+  do_test 2.$tn.3 { sqlite3_get_autocommit db } 0
+
+  # Until there is a ROLLBACK, nothing else works.
+  do_catchsql_test 2.$tn.4 {
+    SELECT * FROM log
+  } {1 {transaction conflict: ROLLBACK is required}}
+  do_catchsql_test 2.$tn.5 {
+    COMMIT
+  } {1 {transaction conflict: ROLLBACK is required}}
+  do_execsql_test 2.$tn.6 {
+    ROLLBACK;
+    SELECT x FROM log ORDER BY x;
+    SELECT n, m FROM cnt;
+  } {1 10 5 0}
+  do_replay_stats_test 2.$tn.7 {0 0 1}
+
+  # And then the application can try again.
+  do_test 2.$tn.8 {
+    execsql BEGIN
+    execsql $read
+    execsql { INSERT INTO log VALUES(77) ; COMMIT }
+    execsql { SELECT x FROM log ORDER BY x }
+  } {1 10 77}
+}
+
+# The error message identifies the statement.
+#
+replay_reset { CREATE TABLE t1(a); INSERT INTO t1 VALUES(1); }
+do_test 2.10 {
+  execsql { BEGIN; SELECT max(a) FROM t1; INSERT INTO t1 VALUES(2); }
+  execsql { INSERT INTO t1 VALUES(3) } db2
+  catchsql { COMMIT }
+} [list 1 "transaction conflict: another connection has changed the result\
+           of: SELECT max(a) FROM t1;"]
+do_execsql_test 2.11 { ROLLBACK }
+
+# Values returned by sqlite3_total_changes() only matter if it is called.
+#
+foreach {tn observe res} {
+  1 {}                {0 {}}
+  2 {db total_changes} {/1 {.*result of: total_changes\(\)}/}
+} {
+  replay_reset {
+    CREATE TABLE t1(a); CREATE TABLE t2(a); CREATE TABLE sz(n);
+    CREATE TRIGGER tr AFTER INSERT ON t1 BEGIN
+      INSERT INTO t2 SELECT 1 FROM sz;
+    END;
+  }
+  do_test 2.12.$tn {
+    execsql { BEGIN; INSERT INTO t1 VALUES(1) }
+    eval $observe
+    execsql { INSERT INTO sz VALUES(1) } db2
+    catchsql { COMMIT }
+  } $res
+  catchsql ROLLBACK
+}
+
+# An error is an observation as well. In this case db2 deletes the row that
+# caused the constraint failure.
+#
+replay_reset { CREATE TABLE t1(a UNIQUE, b); INSERT INTO t1 VALUES(1, 1); }
+do_test 2.20 {
+  execsql { BEGIN }
+  catchsql { INSERT INTO t1 VALUES(1, 2) }
+} {1 {UNIQUE constraint failed: t1.a}}
+do_test 2.21 {
+  execsql { INSERT INTO t1 VALUES(5, 5) }
+  execsql { INSERT INTO t1 VALUES(6, 6) } db2
+  execsql { COMMIT ; SELECT a FROM t1 ORDER BY a }
+} {1 5 6}
+do_test 2.22 {
+  execsql { BEGIN }
+  catchsql { INSERT INTO t1 VALUES(1, 2) }
+  execsql { INSERT INTO t1 VALUES(7, 7) }
+  execsql { DELETE FROM t1 WHERE a=1 } db2
+  catchsql { COMMIT }
+} {/1 {transaction conflict.*}/}
+do_execsql_test 2.23 { ROLLBACK }
+
+#-------------------------------------------------------------------------
+# Bound parameters. The values used are those that were bound at the time
+# the statement was run.
+#
+replay_reset { CREATE TABLE t1(k PRIMARY KEY, v); }
+do_test 3.1 {
+  execsql BEGIN
+  set stmt [sqlite3_prepare_v2 db "INSERT INTO t1 VALUES(?, ?)" -1 dummy]
+  foreach {k v} {a one b two c three} {
+    sqlite3_bind_text $stmt 1 $k -1
+    sqlite3_bind_text $stmt 2 $v -1
+    sqlite3_step $stmt
+    sqlite3_reset $stmt
+  }
+  sqlite3_bind_text $stmt 1 xxx -1
+  sqlite3_clear_bindings $stmt
+  sqlite3_finalize $stmt
+  execsql { INSERT INTO t1 VALUES('z', zeroblob(3)) } db2
+  execsql { COMMIT }
+  execsql { SELECT k, quote(v) FROM t1 ORDER BY k }
+} {a 'one' b 'two' c 'three' z X'000000'}
+
+# random(), and the current time, are the same if they have been observed.
+#
+replay_reset { CREATE TABLE t1(k PRIMARY KEY, v); }
+do_test 3.2 {
+  execsql BEGIN
+  set r [db one { SELECT hex(randomblob(16)) || random() }]
+  set t [db one { SELECT julianday('now') }]
+  set s [db one { INSERT INTO t1 VALUES(1, random()) RETURNING v }]
+  after 20
+  execsql { INSERT INTO t1 VALUES('z', 'z') } db2
+  execsql { COMMIT }
+  expr {[db one { SELECT v FROM t1 WHERE k=1 }]==$s}
+} 1
+do_test 3.3 {
+  expr {[db one { SELECT hex(randomblob(16)) || random() }]!=$r}
+} 1
+
+#-------------------------------------------------------------------------
+# Rowids. Two transactions that insert into the same table are assigned
+# different rowids, so that neither is disturbed by the other.
+#
+foreach {tn decl} {
+  1 "id INTEGER PRIMARY KEY"
+  2 "id INTEGER PRIMARY KEY AUTOINCREMENT"
+} {
+  replay_reset "
+    CREATE TABLE ord($decl, x);
+    CREATE TABLE item(oid, y);
+    INSERT INTO ord(x) VALUES('first');
+  "
+  do_test 4.$tn.1 {
+    foreach d {db db2} {
+      $d eval { BEGIN; INSERT INTO ord(x) VALUES('o') }
+      set rowid [$d last_insert_rowid]
+      $d eval { INSERT INTO item VALUES($rowid, $d) }
+    }
+    db2 eval COMMIT
+    db eval COMMIT
+    execsql { SELECT count(*) FROM ord }
+  } 3
+  do_execsql_test 4.$tn.2 {
+    SELECT y FROM item, ord WHERE oid=id AND x='o' ORDER BY y;
+  } {db db2}
+  do_execsql_test 4.$tn.3 { PRAGMA integrity_check } ok
+
+  # Without any concurrency, the rowids assigned are the same as ever.
+  do_test 4.$tn.4 {
+    set res [list]
+    foreach sql {
+      { INSERT INTO ord(x) VALUES('a') }
+      { BEGIN; INSERT INTO ord(x) VALUES('b'); COMMIT }
+      { BEGIN; INSERT INTO ord(x) VALUES('b'); ROLLBACK }
+      { BEGIN IMMEDIATE; INSERT INTO ord(x) VALUES('b'); ROLLBACK }
+      { BEGIN; SAVEPOINT s; INSERT INTO ord(x) VALUES('b'); ROLLBACK TO s;
+        INSERT INTO ord(x) VALUES('c'); COMMIT }
+      { INSERT INTO ord(x) VALUES('d') }
+      { BEGIN; INSERT INTO ord(x) VALUES('e'), ('f'), ('g'), ('h'); COMMIT }
+      { BEGIN; INSERT INTO ord(x) VALUES('e'); COMMIT }
+    } {
+      db eval $sql
+      lappend res [db last_insert_rowid]
+    }
+    set res
+  } {4 5 6 6 6 7 11 12}
+}
+do_test 4.3 {
+  execsql { DELETE FROM item; BEGIN; INSERT INTO item VALUES(1,1); COMMIT; }
+  db last_insert_rowid
+} 1
+
+# The file used to coordinate this is deleted along with the wal file.
+do_test 4.4 { file exists test.db-ids } 1
+do_test 4.5 {
+  db2 close
+  db close
+  list [file exists test.db-ids] [file exists test.db-wal]
+} {0 0}
+sqlite3 db test.db
+sqlite3 db2 test.db
+
+# A connection that does not take part, for example one that is using an
+# unmodified version of SQLite, might use the same rowid. In that case the
+# conflict is detected.
+#
+replay_reset { CREATE TABLE t1(id INTEGER PRIMARY KEY, x); }
+do_test 4.6 {
+  db2 eval { PRAGMA replay = OFF }
+  execsql { BEGIN; INSERT INTO t1(x) VALUES('db') }
+  db last_insert_rowid
+  execsql { INSERT INTO t1(x) VALUES('db2') } db2
+  catchsql { COMMIT }
+} {/1 {transaction conflict.*}/}
+do_execsql_test 4.7 { ROLLBACK ; SELECT * FROM t1 } {1 db2}
+do_test 4.8 {
+  # But not if nobody has looked at the rowid.
+  execsql { BEGIN; INSERT INTO t1(x) VALUES('db') }
+  execsql { INSERT INTO t1(x) VALUES('db2') } db2
+  execsql { COMMIT ; SELECT * FROM t1 }
+} {1 db2 2 db2 3 db}
+
+#-------------------------------------------------------------------------
+# Statements that a CONCURRENT transaction may not normally contain.
+#
+replay_reset { CREATE TABLE t1(a, b); INSERT INTO t1 VALUES(1, 1); }
+do_execsql_test 5.1 {
+  BEGIN;
+    INSERT INTO t1 VALUES(2, 2);
+}
+do_execsql_test -db db2 5.2 { INSERT INTO t1 VALUES(3, 3); }
+do_execsql_test 5.3 {
+    CREATE TABLE t2(x);
+    CREATE INDEX i1 ON t1(a);
+    ALTER TABLE t1 ADD COLUMN c DEFAULT 'c';
+    PRAGMA user_version = 45;
+    INSERT INTO t2 SELECT a FROM t1;
+  COMMIT;
+  SELECT * FROM t1 ORDER BY a;
+  SELECT * FROM t2 ORDER BY x;
+  PRAGMA user_version;
+  PRAGMA integrity_check;
+} {1 1 c 2 2 c 3 3 c 1 2 3 45 ok}
+do_replay_stats_test 5.4 {0 1 0}
+
+# Another connection modifies the schema.
+do_test 5.5 {
+  execsql { BEGIN; INSERT INTO t2 VALUES(100) }
+  execsql { CREATE TABLE t3(z) ; INSERT INTO t3 VALUES(1) } db2
+  execsql { COMMIT ; SELECT max(x) FROM t2 ; SELECT * FROM t3 }
+} {100 1}
+do_test 5.6 {
+  execsql { BEGIN; INSERT INTO t2 VALUES(101) }
+  execsql { DROP TABLE t2 } db2
+  catchsql { COMMIT }
+} {/1 {transaction conflict.*}/}
+do_execsql_test 5.7 ROLLBACK
+
+# If the write lock is not available the statement fails, but the transaction
+# is not lost.
+replay_reset { CREATE TABLE t1(a); }
+do_test 5.8 {
+  execsql { BEGIN IMMEDIATE } db2
+  execsql { BEGIN ; INSERT INTO t1 VALUES('kept') }
+  catchsql { CREATE TABLE t2(b) }
+} {1 {database is locked}}
+do_test 5.9 { catchsql COMMIT } {1 {database is locked}}
+do_execsql_test -db db2 5.10 { INSERT INTO t1 VALUES('db2') ; COMMIT }
+do_execsql_test 5.11 {
+  CREATE TABLE t2(b);
+  COMMIT;
+  SELECT a FROM t1 ORDER BY a;
+  SELECT name FROM sqlite_schema;
+} {db2 kept t1 t2}
+
+# ATTACH.
+do_test 5.12 {
+  forcedelete test.db2
+  execsql { BEGIN ; INSERT INTO t1 VALUES('x') }
+  execsql { INSERT INTO t1 VALUES('y') } db2
+  execsql { ATTACH 'test.db2' AS aux }
+  execsql { COMMIT ; CREATE TABLE aux.t3(c) }
+  execsql { SELECT a FROM t1 ORDER BY a }
+} {db2 kept x y}
+
+#-------------------------------------------------------------------------
+# COMMIT while a SELECT is running. The SELECT is not affected.
+#
+replay_reset {
+  CREATE TABLE t1(a, b);
+  WITH s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<100)
+  INSERT INTO t1 SELECT i, hex(randomblob(50)) FROM s;
+}
+do_test 6.1 {
+  execsql BEGIN
+  set stmt [sqlite3_prepare_v2 db "SELECT a, b FROM t1 ORDER BY rowid" -1 x]
+  sqlite3_step $stmt
+  sqlite3_step $stmt
+  execsql { INSERT INTO t1 VALUES('new', 'new') }
+  execsql { INSERT INTO t1 VALUES('db2', 'db2') } db2
+  execsql { COMMIT }
+  list [sqlite3_column_int $stmt 0] [sqlite3_stmt_busy $stmt]
+} {2 1}
+do_test 6.2 {
+  set res [list]
+  while {[sqlite3_step $stmt]=="SQLITE_ROW"} {
+    lappend res [sqlite3_column_int $stmt 0]
+  }
+  set ex [list]
+  for {set i 3} {$i<=100} {incr i} { lappend ex $i }
+  # As ever, a SELECT may return rows added by the same connection. But not
+  # those added by db2.
+  lappend ex 0
+  expr {$res==$ex}
+} 1
+do_test 6.3 {
+  list [sqlite3_step $stmt] [sqlite3_column_int $stmt 0] \
+       [sqlite3_finalize $stmt]
+} {SQLITE_ROW 1 SQLITE_OK}
+do_execsql_test 6.4 { SELECT count(*) FROM t1 } 102
+
+# The same, but for escalation.
+do_test 6.5 {
+  execsql { BEGIN; INSERT INTO t1 VALUES('more', 'more') }
+  set res [list]
+  db eval { SELECT a FROM t1 WHERE a<=5 } {
+    if {$a==2} { execsql { CREATE TABLE t2(x) } }
+    lappend res $a
+  }
+  execsql { COMMIT }
+  list $res [execsql { SELECT count(*) FROM t1 }]
+} {{1 2 3 4 5} 103}
+
+# A statement that is abandoned part way through.
+do_test 6.6 {
+  execsql BEGIN
+  set stmt [sqlite3_prepare_v2 db "SELECT a FROM t1 ORDER BY rowid" -1 x]
+  sqlite3_step $stmt
+  sqlite3_reset $stmt
+  sqlite3_step $stmt
+  sqlite3_step $stmt
+  sqlite3_finalize $stmt
+  execsql { UPDATE t1 SET b=1 WHERE a=1 }
+  # Rows that the application did not get as far as reading do not matter
+  execsql { DELETE FROM t1 WHERE a=50 } db2
+  execsql { COMMIT ; SELECT count(*) FROM t1 }
+} 102
+do_replay_stats_test 6.7 {2 1 0}
+
+#-------------------------------------------------------------------------
+# Savepoints, temp tables and foreign keys.
+#
+replay_reset {
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c(pid REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+  INSERT INTO p VALUES(1), (2);
+}
+do_test 7.1 {
+  execsql {
+    CREATE TEMP TABLE tt(x);
+    BEGIN;
+      INSERT INTO tt VALUES('t');
+      SAVEPOINT one;
+        INSERT INTO c VALUES(1);
+        SAVEPOINT two;
+          INSERT INTO c VALUES(2);
+        ROLLBACK TO two;
+      RELEASE one;
+  }
+  execsql { INSERT INTO c VALUES(2) } db2
+  execsql { COMMIT ; SELECT pid FROM c ORDER BY 1; SELECT x FROM tt; }
+} {1 2 t}
+do_test 7.2 {
+  # The parent key is removed after the child has been inserted
+  execsql { PRAGMA foreign_keys = 1; DELETE FROM c; }
+  execsql { BEGIN; INSERT INTO c VALUES(2); }
+  execsql { DELETE FROM p WHERE id=2 } db2
+  catchsql { COMMIT }
+} {1 {FOREIGN KEY constraint failed}}
+do_execsql_test 7.3 {
+  INSERT INTO p VALUES(2);
+  COMMIT;
+  SELECT * FROM c;
+} {2}
+
+#-------------------------------------------------------------------------
+# The upgrade of a read transaction to a write transaction in cases where
+# there is no support for CONCURRENT: rollback mode, and auto-vacuum.
+#
+replay_reset { CREATE TABLE t1(a); INSERT INTO t1 VALUES(1); } delete
+do_test 8.1 {
+  db2 timeout 2000
+  execsql { BEGIN ; SELECT a FROM t1 }
+  execsql { BEGIN ; SELECT a FROM t1 } db2
+  execsql { INSERT INTO t1 VALUES(2) }
+  catchsql { COMMIT }
+} {1 {database is locked}}
+do_test 8.2 {
+  # Ordinarily this is a deadlock. db2 releases its read-lock and waits.
+  proc xBusy {n} { catchsql COMMIT; return 0 }
+  db2 busy xBusy
+  catchsql { INSERT INTO t1 VALUES(3) } db2
+} {/1 {transaction conflict.*}/}
+do_execsql_test -db db2 8.3 { ROLLBACK; SELECT a FROM t1 } {1 2}
+
+do_test 8.4 {
+  catch { db2 close }
+  reset_db
+  execsql {
+    PRAGMA auto_vacuum = 1;
+    PRAGMA journal_mode = wal;
+    PRAGMA replay = 1;
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(a);
+    INSERT INTO t1 VALUES(1);
+  }
+  sqlite3 db2 test.db
+  execsql { BEGIN; SELECT a FROM t1; }
+  execsql { INSERT INTO t2 VALUES(2) } db2
+  execsql { INSERT INTO t2 VALUES(3); COMMIT; SELECT * FROM t2 }
+} {2 3}
+
+#-------------------------------------------------------------------------
+# Cases in which replay is not used: hooks, incremental blobs in read-only
+# transactions, and a statement that was already running.
+#
+replay_reset { CREATE TABLE t1(a INTEGER PRIMARY KEY, b) }
+do_test 9.1 {
+  db update_hook [list lappend ::hook]
+  set ::hook [list]
+  execsql { BEGIN; INSERT INTO t1 VALUES(1, 1); }
+  set res [catchsql { INSERT INTO t1 VALUES(2, 2) } db2]
+  execsql { COMMIT }
+  db update_hook {}
+  list $res [llength $::hook]
+} {{1 {database is locked}} 4}
+ifcapable incrblob {
+  do_test 9.2 {
+    execsql { INSERT INTO t1 VALUES(2, 'abcdef'), (3, 'xyz') }
+    execsql { BEGIN; UPDATE t1 SET b='abcxxx' WHERE a=2; }
+    execsql { UPDATE t1 SET b='zzz' WHERE a=3; } db2
+    set fd [db incrblob t1 b 2]
+    seek $fd 3
+    puts -nonewline $fd def
+    close $fd
+    execsql { COMMIT; SELECT b FROM t1 WHERE a>1 }
+  } {abcdef zzz}
+}
+
+#-------------------------------------------------------------------------
+# FTS5 writes to its shadow tables when the transaction is committed.
+#
+ifcapable fts5 {
+  replay_reset { CREATE VIRTUAL TABLE ft USING fts5(x) }
+  do_test 10.1 {
+    execsql { BEGIN; INSERT INTO ft VALUES('hello world') }
+    execsql { INSERT INTO ft VALUES('hello there') } db2
+    execsql { COMMIT; SELECT x FROM ft('hello') ORDER BY x }
+  } {{hello there} {hello world}}
+  do_execsql_test 10.2 { INSERT INTO ft(ft) VALUES('integrity-check') }
+}
+
+#-------------------------------------------------------------------------
+# A transaction that is too large to be kept in memory.
+#
+replay_reset { CREATE TABLE t1(a, b); }
+do_test 11.1 {
+  execsql { BEGIN }
+  for {set i 0} {$i<50} {incr i} {
+    execsql { INSERT INTO t1 VALUES($i, randomblob(1000000)) }
+    if {$i==5} { execsql { INSERT INTO t1 VALUES('db2', 1) } db2 }
+  }
+  execsql { COMMIT ; SELECT count(*), sum(a) FROM t1 }
+} {51 1225.0}
+do_replay_stats_test 11.2 {0 1 0}
+
+#-------------------------------------------------------------------------
+# All page sizes. 65536 is a special case in the wal-index header.
+#
+foreach pgsz {512 4096 32768 65536} {
+  reset_db
+  do_execsql_test 13.$pgsz.1 "PRAGMA page_size = $pgsz"
+  do_execsql_test 13.$pgsz.2 {
+    PRAGMA replay = 1;
+    PRAGMA journal_mode = wal;
+    CREATE TABLE t1(a);
+    INSERT INTO t1 VALUES(1);
+    BEGIN; INSERT INTO t1 VALUES(2); COMMIT;
+    INSERT INTO t1 VALUES(3);
+  } wal
+  do_test 13.$pgsz.3 {
+    forcecopy test.db test.db2
+    forcecopy test.db-wal test.db2-wal
+    sqlite3 db2 test.db2
+    execsql { SELECT a FROM t1; PRAGMA integrity_check } db2
+  } {1 2 3 ok}
+  db2 close
+}
+
+# R-Tree tables leave a statement running until the transaction ends.
+#
+ifcapable rtree {
+  replay_reset {
+    CREATE VIRTUAL TABLE rt USING rtree(id, x1, x2);
+    CREATE TABLE t1(a);
+  }
+  do_test 14.1 {
+    execsql { BEGIN }
+    for {set i 1} {$i<=200} {incr i} {
+      execsql { INSERT INTO rt VALUES($i, $i, $i+1) }
+    }
+    execsql { INSERT INTO rt VALUES(1000, 1, 2) } db2
+    execsql { COMMIT; SELECT count(*), rtreecheck('rt') FROM rt }
+  } {201 ok}
+  do_test 14.2 {
+    execsql { BEGIN; DELETE FROM rt WHERE id<150; }
+    execsql { INSERT INTO t1 VALUES(1) } db2
+    execsql { CREATE TABLE t2(b); COMMIT }
+    execsql { SELECT count(*), rtreecheck('rt') FROM rt }
+  } {52 ok}
+}
+
+#-------------------------------------------------------------------------
+# A multi-process test. Each process does the following in a loop, with no
+# provision for retrying if COMMIT fails.
+#
+do_multiclient_test tn {
+  if {$tn>2} continue
+  do_test 12.$tn.1 {
+    sql1 {
+      PRAGMA journal_mode = wal;
+      CREATE TABLE t1(id INTEGER PRIMARY KEY AUTOINCREMENT, who, n);
+      CREATE TABLE t2(id INTEGER PRIMARY KEY, ref);
+      CREATE TABLE tot(who PRIMARY KEY, n);
+      INSERT INTO tot VALUES('one', 0), ('two', 0), ('three', 0);
+    }
+    foreach {n d} {1 db 2 db2 3 db3} { code$n [string map [list %DB% $d] {
+      %DB% timeout 5000
+      %DB% eval { PRAGMA replay = 1 }
+      proc %DB%_work {who} {
+        %DB% eval BEGIN
+        set c [%DB% one {SELECT n FROM tot WHERE who=$who}]
+        %DB% eval { INSERT INTO t1(who, n) VALUES($who, $c) }
+        set r [%DB% last_insert_rowid]
+        %DB% eval { INSERT INTO t2(ref) VALUES($r) }
+        incr c
+        %DB% eval { UPDATE tot SET n=$c WHERE who=$who }
+      }
+    }] }
+    for {set i 0} {$i<50} {incr i} {
+      code1 { db_work one }
+      code2 { db2_work two }
+      code3 { db3_work three }
+      foreach j [lrange {1 2 3 1 2} [expr $i%3] [expr $i%3+2]] {
+        sql$j { COMMIT }
+      }
+    }
+    sql1 { SELECT * FROM tot }
+  } {one 50 two 50 three 50}
+  do_test 12.$tn.2 {
+    sql2 {
+      SELECT who, count(*), count(DISTINCT n) FROM t1 GROUP BY who;
+      SELECT count(*) FROM t1, t2 WHERE t1.id=ref;
+      PRAGMA integrity_check;
+    }
+  } {one 50 50 three 50 50 two 50 50 150 ok}
+}
+
+catch { db2 close }
+finish_test

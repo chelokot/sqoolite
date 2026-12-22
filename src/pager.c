@@ -6690,6 +6690,28 @@ void sqlite3PagerSetDbsize(Pager *pPager, Pgno nSz){
 
 /* !defined(SQLITE_OMIT_CONCURRENT)
 **
+** Return the number of bytes by which the page cache exceeds its configured
+** size. This happens when a CONCURRENT transaction modifies a large number
+** of pages, as they may not be written to disk until it is committed.
+*/
+i64 sqlite3PagerOverflow(Pager *pPager){
+  i64 nPg = sqlite3PcachePagecount(pPager->pPCache);
+  nPg -= sqlite3PcacheSetSpillsize(pPager->pPCache, 0);
+  return nPg>0 ? nPg*pPager->pageSize : 0;
+}
+
+/* !defined(SQLITE_OMIT_CONCURRENT)
+**
+** Return a counter that is incremented each time a transaction is committed
+** to a wal database, as of the snapshot currently open. Return 0 if this is
+** not a wal database.
+*/
+u32 sqlite3PagerWalChange(Pager *pPager){
+  return pagerUseWal(pPager) ? sqlite3WalChange(pPager->pWal) : 0;
+}
+
+/* !defined(SQLITE_OMIT_CONCURRENT)
+**
 ** If this is a WAL mode connection and the WRITER lock is currently held,
 ** relinquish it.
 */

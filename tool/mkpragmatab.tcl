@@ -137,6 +137,16 @@ set pragma_def {
   ARG:  SQLITE_ReadUncommit
   IF:   !defined(SQLITE_OMIT_FLAG_PRAGMAS)
 
+  NAME: replay
+  TYPE: FLAG
+  ARG:  SQLITE_Replay
+  IF:   !defined(SQLITE_OMIT_FLAG_PRAGMAS)
+
+  NAME: replay_stats
+  FLAG: ReadOnly Result0
+  COLS: replayed escalated conflicts
+  IF:   !defined(SQLITE_OMIT_CONCURRENT)
+
   NAME: recursive_triggers
   TYPE: FLAG
   ARG:  SQLITE_RecTriggers

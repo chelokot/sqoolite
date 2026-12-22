@@ -350,6 +350,7 @@ static void detachFunc(
   }
 
   detachTempTriggers(db, pDb->pSchema);
+  sqlite3RowidSeqClose(db, pDb);
   sqlite3BtreeClose(pDb->pBt);
   pDb->pBt = 0;
   pDb->pSchema = 0;
@@ -425,6 +426,7 @@ static void codeAttach(
     ** statements).
     */
     sqlite3VdbeAddOp1(v, OP_Expire, (type==SQLITE_ATTACH));
+    sqlite3VdbeNeedWriteLock(v);
   }
   
 attach_end:

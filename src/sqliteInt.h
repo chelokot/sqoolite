@@ -1404,6 +1404,8 @@ typedef struct PrintfArguments PrintfArguments;
 typedef struct RCStr RCStr;
 typedef struct RenameToken RenameToken;
 typedef struct Returning Returning;
+typedef struct ReplayLog ReplayLog;
+typedef struct RowidSeq RowidSeq;
 typedef struct RowSet RowSet;
 typedef struct Savepoint Savepoint;
 typedef struct Select Select;
@@ -1506,7 +1508,7 @@ typedef int VList;
 # define SQLITE_DEFAULT_SYNCHRONOUS 2
 #endif
 #ifndef SQLITE_DEFAULT_WAL_SYNCHRONOUS
-# define SQLITE_DEFAULT_WAL_SYNCHRONOUS SQLITE_DEFAULT_SYNCHRONOUS
+# define SQLITE_DEFAULT_WAL_SYNCHRONOUS 1
 #endif
 
 /*
@@ -1530,6 +1532,9 @@ struct Db {
   u8 safety_level;     /* How aggressive at syncing data to disk */
   u8 bSyncSet;         /* True if "PRAGMA synchronous=N" has been run */
   Schema *pSchema;     /* Pointer to database schema (possibly shared) */
+#ifndef SQLITE_OMIT_CONCURRENT
+  RowidSeq *pRowidSeq; /* Used to allocate rowids. See replay.c */
+#endif
 };
 
 /*
@@ -1842,6 +1847,11 @@ struct sqlite3 {
   int *pnBytesFreed;            /* If not NULL, increment this in DbFree() */
   DbClientData *pDbData;        /* sqlite3_set_clientdata() content */
   u64 nSpill;                   /* TEMP content spilled to disk */
+#ifndef SQLITE_OMIT_CONCURRENT
+  ReplayLog *pReplay;           /* Log of current transaction, or NULL */
+  u32 nReplayTx;                /* Number of transactions logged */
+  i64 aReplayStat[3];           /* Values for "PRAGMA replay_stats" */
+#endif
 #ifdef SQLITE_ENABLE_UNLOCK_NOTIFY
   /* The following variables are all protected by the STATIC_MAIN
   ** mutex, not by sqlite3.mutex. They are used by code in notify.c.
@@ -1935,6 +1945,7 @@ struct sqlite3 {
 #define SQLITE_AttachCreate   HI(0x00010) /* ATTACH allowed to create new dbs */
 #define SQLITE_AttachWrite    HI(0x00020) /* ATTACH allowed to open for write */
 #define SQLITE_Comments       HI(0x00040) /* Enable SQL comments */
+#define SQLITE_Replay         HI(0x00080) /* BEGIN is CONCURRENT, with replay */
 
 /* Flags used by the Pragma noop_update enhancement */
 #define SQLITE_NoopUpdate     HI(0x0001000) /* UPDATE operations are no-ops */
@@ -5347,6 +5358,23 @@ void sqlite3PrngRestoreState(void);
 #endif
 void sqlite3FastPrngInit(FastPrng*);
 void sqlite3FastRandomness(FastPrng*, int N, void *P);
+
+#ifndef SQLITE_OMIT_CONCURRENT
+int sqlite3ReplayBegin(sqlite3*, int bExplicit);
+void sqlite3ReplayEnd(sqlite3*, int bCommit);
+void sqlite3ReplayDisable(sqlite3*);
+int sqlite3ReplayDirectAccess(sqlite3*, int bWrite);
+void sqlite3ReplayObserve(sqlite3*, int bChanges);
+i64 sqlite3ReplayTime(sqlite3*);
+void sqlite3RowidSeqEnd(sqlite3*, int bCommit);
+void sqlite3RowidSeqClose(sqlite3*, Db*);
+#else
+# define sqlite3ReplayBegin(db,b) 0
+# define sqlite3ReplayEnd(db,b)
+# define sqlite3ReplayDisable(db)
+# define sqlite3ReplayDirectAccess(db,b) SQLITE_OK
+# define sqlite3RowidSeqClose(db,pDb)
+#endif
 void sqlite3RollbackAll(sqlite3*,int);
 void sqlite3CodeVerifySchema(Parse*, int);
 void sqlite3CodeVerifyNamedSchema(Parse*, const char *zDb);

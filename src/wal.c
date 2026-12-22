@@ -4072,10 +4072,10 @@ int sqlite3WalUpgradeSnapshot(Wal *pWal){
   assert( pWal->writeLock );
 
   SEH_TRY {
-    assert( pWal->szPage==pWal->hdr.szPage );
+    assert( (int)pWal->szPage==walPagesize(pWal) );
     memcpy(&pWal->hdr, (void*)walIndexHdr(pWal), sizeof(WalIndexHdr));
-    assert( pWal->szPage==pWal->hdr.szPage || pWal->szPage==0 );
-    pWal->szPage = pWal->hdr.szPage;
+    assert( (int)pWal->szPage==walPagesize(pWal) || pWal->szPage==0 );
+    pWal->szPage = walPagesize(pWal);
 
     /* If this client has its read-lock on slot aReadmark[0] and the entire
     ** wal has not been checkpointed, switch it to a different slot. Otherwise
@@ -4086,6 +4086,15 @@ int sqlite3WalUpgradeSnapshot(Wal *pWal){
     }
   } SEH_EXCEPT( rc = SQLITE_IOERR_IN_PAGE; )
   return rc;
+}
+
+/* !defined(SQLITE_OMIT_CONCURRENT)
+**
+** Return the value of the counter that is incremented each time a transaction
+** is committed, as of the current snapshot.
+*/
+u32 sqlite3WalChange(Wal *pWal){
+  return pWal->hdr.iChange;
 }
 #endif   /* SQLITE_OMIT_CONCURRENT */
 

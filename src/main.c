@@ -1140,6 +1140,9 @@ sqlite_int64 sqlite3_last_insert_rowid(sqlite3 *db){
   }
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifndef SQLITE_OMIT_CONCURRENT
+  if( db->pReplay ) sqlite3ReplayObserve(db, 0);
+#endif
   iRet = db->lastRowid;
   sqlite3_mutex_leave(db->mutex);
   return iRet;
@@ -1156,6 +1159,7 @@ void sqlite3_set_last_insert_rowid(sqlite3 *db, sqlite3_int64 iRowid){
   }
 #endif
   sqlite3_mutex_enter(db->mutex);
+  sqlite3ReplayDisable(db);
   db->lastRowid = iRowid;
   sqlite3_mutex_leave(db->mutex);
 }
@@ -1193,6 +1197,9 @@ sqlite3_int64 sqlite3_total_changes64(sqlite3 *db){
   }
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifndef SQLITE_OMIT_CONCURRENT
+  if( db->pReplay ) sqlite3ReplayObserve(db, 1);
+#endif
   iRet = db->nTotalChange;
   sqlite3_mutex_leave(db->mutex);
   return iRet;
@@ -1429,6 +1436,7 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   for(j=0; j<db->nDb; j++){
     struct Db *pDb = &db->aDb[j];
     if( pDb->pBt ){
+      sqlite3RowidSeqClose(db, pDb);
       sqlite3BtreeClose(pDb->pBt);
       pDb->pBt = 0;
       if( j!=1 ){
@@ -1543,6 +1551,7 @@ void sqlite3RollbackAll(sqlite3 *db, int tripCode){
     }
   }
   sqlite3VtabRollback(db);
+  sqlite3ReplayEnd(db, 0);
   sqlite3EndBenignMalloc();
 
   if( schemaChange ){
@@ -1759,28 +1768,31 @@ static int sqliteDefaultBusyCallback(
 #if SQLITE_OS_WIN || !defined(HAVE_NANOSLEEP) || HAVE_NANOSLEEP
   /* This case is for systems that have support for sleeping for fractions of
   ** a second.  Examples:  All windows systems, unix systems with nanosleep() */
-  static const u8 delays[] =
-     { 1, 2, 5, 10, 15, 20, 25, 25,  25,  50,  50, 100 };
-  static const u8 totals[] =
-     { 0, 1, 3,  8, 18, 33, 53, 78, 103, 128, 178, 228 };
+#if SQLITE_BUSY_MXDELAY>1000
+  static const int delays[] =    /* Microseconds */
+     { 1000, 2000, 5000, 10000, 15000, 20000, 25000, 25000, 25000,
+       50000, 50000, 100000 };
+#else
+  /* A lock is typically held for a few microseconds. If waiting clients only
+  ** look for an opportunity to grab it every now and then, then those that
+  ** are not waiting nearly always get there first. */
+  static const int delays[] = { 20, 50, 100, 200, 500, SQLITE_BUSY_MXDELAY };
+#endif
 # define NDELAY ArraySize(delays)
   sqlite3 *db = (sqlite3 *)ptr;
-  int tmout = db->busyTimeout;
-  int delay, prior;
+  i64 tmout = db->busyTimeout*(i64)1000;
+  i64 delay, prior = 0;
+  int i;
 
   assert( count>=0 );
-  if( count < NDELAY ){
-    delay = delays[count];
-    prior = totals[count];
-  }else{
-    delay = delays[NDELAY-1];
-    prior = totals[NDELAY-1] + delay*(count-(NDELAY-1));
-  }
+  for(i=0; i<count && i<NDELAY-1; i++) prior += delays[i];
+  delay = delays[i];
+  prior += delay*(count-i);
   if( prior + delay > tmout ){
     delay = tmout - prior;
     if( delay<=0 ) return 0;
   }
-  sqlite3OsSleep(db->pVfs, delay*1000);
+  sqlite3OsSleep(db->pVfs, (int)delay);
   return 1;
 #else
   /* This case for unix systems that lack usleep() support.  Sleeping
@@ -3502,6 +3514,9 @@ static int openDatabase(
                  | SQLITE_AttachCreate
                  | SQLITE_AttachWrite
                  | SQLITE_Comments
+#if SQLITE_DEFAULT_REPLAY
+                 | SQLITE_Replay
+#endif
 #if !defined(SQLITE_TRUSTED_SCHEMA) || SQLITE_TRUSTED_SCHEMA+0!=0
                  | SQLITE_TrustedSchema
 #endif
@@ -3725,6 +3740,9 @@ static int openDatabase(
                         sqlite3GlobalConfig.nLookaside);
 
   sqlite3_wal_autocheckpoint(db, SQLITE_DEFAULT_WAL_AUTOCHECKPOINT);
+#if SQLITE_DEFAULT_BUSY_TIMEOUT>0
+  sqlite3_busy_timeout(db, SQLITE_DEFAULT_BUSY_TIMEOUT);
+#endif
 
 opendb_out:
   if( db ){
@@ -5205,6 +5223,7 @@ int sqlite3_snapshot_open(
   sqlite3_mutex_enter(db->mutex);
   if( db->autoCommit==0 ){
     int iDb;
+    sqlite3ReplayDisable(db);
     iDb = sqlite3FindDbName(db, zDb);
     if( iDb==0 || iDb>1 ){
       Btree *pBt = db->aDb[iDb].pBt;

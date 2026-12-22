@@ -361,6 +361,7 @@ void sqlite3BtreeIncrblobCursor(BtCursor *);
 #endif
 void sqlite3BtreeClearCursor(BtCursor *);
 int sqlite3BtreeSetVersion(Btree *pBt, int iVersion);
+void sqlite3BtreeNoDefaultWal(Btree*);
 int sqlite3BtreeCursorHasHint(BtCursor*, unsigned int mask);
 int sqlite3BtreeIsReadonly(Btree *pBt);
 int sqlite3HeaderSizeBtree(void);

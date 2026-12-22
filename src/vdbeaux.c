@@ -146,6 +146,11 @@ void sqlite3VdbeSwap(Vdbe *pA, Vdbe *pB){
   pA->zNormSql = pB->zNormSql;
   pB->zNormSql = zTmp;
 #endif
+#ifndef SQLITE_OMIT_CONCURRENT
+  pB->iReplayTx = pA->iReplayTx;
+  pB->iReplayRun = pA->iReplayRun;
+  pB->pReplaySql = pA->pReplaySql;
+#endif
   pB->prepFlags = pA->prepFlags;
   memcpy(pB->aCounter, pA->aCounter, sizeof(pB->aCounter));
   pB->aCounter[SQLITE_STMTSTATUS_REPREPARE]++;
@@ -925,9 +930,17 @@ static void resolveP2Values(Vdbe *p, int *pMaxVtabArgs){
       switch( pOp->opcode ){
         case OP_Transaction: {
           if( pOp->p2!=0 ) p->readOnly = 0;
-          /* no break */ deliberate_fall_through
+          p->bIsReader = 1;
+          break;
         }
-        case OP_AutoCommit:
+        case OP_AutoCommit: {
+          if( pParse->explain==0 ){
+            p->eTxnCtrl = pOp->p1==0 ? VDBE_TXN_BEGIN :
+                          pOp->p2==0 ? VDBE_TXN_COMMIT : VDBE_TXN_ROLLBACK;
+          }
+          p->bIsReader = 1;
+          break;
+        }
         case OP_Savepoint: {
           p->bIsReader = 1;
           break;
@@ -2064,6 +2077,15 @@ char *sqlite3VdbeDisplayP4(sqlite3 *db, Op *pOp){
   return sqlite3StrAccumFinish(&x);
 }
 #endif /* VDBE_DISPLAY_P4 */
+
+/*
+** Declare that prepared statement p may not be run as part of a CONCURRENT
+** transaction. If it is, then the transaction will first be upgraded to one
+** that holds the write lock.
+*/
+void sqlite3VdbeNeedWriteLock(Vdbe *p){
+  p->bWriteLock = 1;
+}
 
 /*
 ** Declare to the Vdbe that the BTree object at db->aDb[i] is used.
@@ -3252,7 +3274,7 @@ static void checkActiveVdbeCnt(sqlite3 *db){
   int nRead = 0;
   p = db->pVdbe;
   while( p ){
-    if( sqlite3_stmt_busy((sqlite3_stmt*)p) ){
+    if( p->eVdbeState==VDBE_RUN_STATE ){
       cnt++;
       if( p->readOnly==0 ) nWrite++;
       if( p->bIsReader ) nRead++;
@@ -3519,6 +3541,7 @@ int sqlite3VdbeHalt(Vdbe *p){
           db->nDeferredImmCons = 0;
           db->flags &= ~(u64)SQLITE_DeferFKs;
           sqlite3CommitInternalChanges(db);
+          sqlite3ReplayEnd(db, 1);
         }
       }else if( p->rc==SQLITE_SCHEMA && db->nVdbeActive>1 ){
         p->nChange = 0;
@@ -3690,7 +3713,15 @@ int sqlite3VdbeReset(Vdbe *p){
   ** error, then it might not have been halted properly.  So halt
   ** it now.
   */
-  if( p->eVdbeState==VDBE_RUN_STATE ) sqlite3VdbeHalt(p);
+  if( p->eVdbeState==VDBE_RUN_STATE ){
+#ifndef SQLITE_OMIT_CONCURRENT
+    if( db->pReplay ) sqlite3ReplayAbandon(p);
+#endif
+    sqlite3VdbeHalt(p);
+  }
+#ifndef SQLITE_OMIT_CONCURRENT
+  sqlite3ReplaySpoolFree(p);
+#endif
 
   /* If the VDBE has been run even partially, then transfer the error code
   ** and error message from the VDBE into the main database structure.  But

@@ -297,6 +297,7 @@ foreach file {
    printf.c
    treeview.c
    random.c
+   replay.c
    threads.c
    utf.c
    util.c

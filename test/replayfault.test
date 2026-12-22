@@ -1,0 +1,88 @@
+# 2026-12-22
+#
+# The author disclaims copyright to this source code.  In place of
+# a legal notice, here is a blessing:
+#
+#    May you do good and not evil.
+#    May you find forgiveness for yourself and forgive others.
+#    May you share freely, never taking more than you give.
+#
+#***********************************************************************
+#
+# Fault injection tests for transaction replay.
+#
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+source $testdir/malloc_common.tcl
+set ::testprefix replayfault
+
+ifcapable !concurrent { finish_test ; return }
+
+do_execsql_test 1.0 {
+  PRAGMA journal_mode = wal;
+  CREATE TABLE t1(id INTEGER PRIMARY KEY, x);
+  CREATE TABLE t2(y);
+  INSERT INTO t1 VALUES(1, 'one');
+} wal
+faultsim_save_and_close
+
+# If a fault occurs then either the transaction is committed in full, or it
+# has no effect at all.
+#
+foreach {tn body} {
+  1 {
+    INSERT INTO t1(x) VALUES('two');
+    INSERT INTO t2 SELECT max(id) FROM t1 WHERE x='two';
+    COMMIT;
+  }
+  2 {
+    INSERT INTO t1(x) VALUES('two');
+    CREATE TABLE t3(z);
+    INSERT INTO t2 SELECT max(id) FROM t1 WHERE x='two';
+    COMMIT;
+  }
+} {
+  do_faultsim_test 1.$tn -faults {oom* ioerr* full* cantopen*} -prep {
+    catch { db2 close }
+    faultsim_restore_and_reopen
+    execsql { PRAGMA replay = 1 }
+    sqlite3 db2 test.db
+    execsql { PRAGMA replay = 1; SELECT * FROM t1 } db2
+    execsql { BEGIN; SELECT x FROM t1 WHERE id=1; }
+    execsql { INSERT INTO t1(x) VALUES('other') } db2
+  } -body [list execsql $body] -test {
+    catch { db2 close }
+    catch { db close }
+    sqlite3 db test.db
+    set n [db eval {
+      SELECT (SELECT count(*) FROM t1 WHERE x='two')
+          || (SELECT count(*) FROM t1, t2 WHERE id=y)
+    }]
+    if {$testrc==0 && $n!="11"} { error "transaction was lost: $n" }
+    if {$n!="11" && $n!="00"} { error "transaction is not atomic: $n" }
+    if {[db one {SELECT count(*) FROM t1 WHERE x='other'}]!=1} {
+      error "other transaction was lost"
+    }
+    if {[db one {PRAGMA integrity_check}]!="ok"} { error "corrupt" }
+  }
+}
+
+# COMMIT while a SELECT is running.
+#
+do_faultsim_test 2 -faults oom* -prep {
+  faultsim_restore_and_reopen
+  execsql { PRAGMA replay = 1; INSERT INTO t1(x) VALUES('two'), ('three') }
+} -body {
+  set ::res [list]
+  db eval BEGIN
+  db eval { SELECT x FROM t1 } {
+    if {$x=="one"} { db eval { INSERT INTO t2 VALUES(1); COMMIT } }
+    lappend ::res $x
+  }
+  set ::res
+} -test {
+  faultsim_test_result {0 {one two three}}
+}
+
+finish_test

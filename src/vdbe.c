@@ -956,7 +956,11 @@ int sqlite3VdbeExec(
   testcase( p->rc!=SQLITE_OK );
   p->rc = SQLITE_OK;
   assert( p->bIsReader || p->readOnly!=0 );
+#ifndef SQLITE_OMIT_CONCURRENT
+  p->iCurrentTime = db->pReplay ? sqlite3ReplayTime(db) : 0;
+#else
   p->iCurrentTime = 0;
+#endif
   assert( p->explain==0 );
   db->busyHandler.nBusy = 0;
   if( AtomicLoad(&db->u1.isInterrupted) ) goto abort_due_to_interrupt;
@@ -4198,8 +4202,9 @@ case OP_Savepoint: {
 ** VMs (apart from this one), then a ROLLBACK fails.  A COMMIT fails if
 ** there are active writing VMs or active VMs that use shared cache.
 **
-** If P3 is non-zero, then this instruction is being executed as part of
-** a "BEGIN CONCURRENT" command.
+** If P3 is 1, then this instruction is being executed as part of a "BEGIN
+** CONCURRENT" command. If it is 2, then the command is an ordinary BEGIN,
+** which is equivalent to "BEGIN CONCURRENT" if replay is enabled.
 **
 ** This instruction causes the VM to halt.
 */
@@ -4252,6 +4257,7 @@ case OP_AutoCommit: {
       rc = SQLITE_BUSY;
       goto vdbe_return;
     }
+    if( bConcurrent ) bConcurrent = sqlite3ReplayBegin(db, bConcurrent==1);
     assert( bConcurrent==CONCURRENT_NONE || bConcurrent==CONCURRENT_OPEN );
     db->eConcurrent = (u8)bConcurrent;
     sqlite3CloseSavepoints(db);
@@ -5839,7 +5845,7 @@ case OP_NewRowid: {           /* out2 */
   int res;               /* Result of an sqlite3BtreeLast() */
   int cnt;               /* Counter to limit the number of searches */
 #ifndef SQLITE_OMIT_AUTOINCREMENT
-  Mem *pMem;             /* Register holding largest rowid for AUTOINCREMENT */
+  Mem *pMem = 0;         /* Register holding largest rowid for AUTOINCREMENT */
   VdbeFrame *pFrame;     /* Root frame of VDBE */
 #endif
 
@@ -5923,8 +5929,16 @@ case OP_NewRowid: {           /* out2 */
       if( v<pMem->u.i+1 ){
         v = pMem->u.i + 1;
       }
-      pMem->u.i = v;
     }
+#endif
+#ifndef SQLITE_OMIT_CONCURRENT
+    if( !pC->useRandomRowid && (db->flags & SQLITE_Replay)!=0 ){
+      rc = sqlite3ReplayNewRowid(db, pC, &v);
+      if( rc ) goto abort_due_to_error;
+    }
+#endif
+#ifndef SQLITE_OMIT_AUTOINCREMENT
+    if( pOp->p3 && pMem->u.i<v ) pMem->u.i = v;
 #endif
     if( pC->useRandomRowid ){
       /* IMPLEMENTATION-OF: R-07677-41881 If the largest ROWID is equal to the
@@ -8436,7 +8450,11 @@ case OP_JournalMode: {    /* out2 */
   pBt = db->aDb[pOp->p1].pBt;
   pPager = sqlite3BtreePager(pBt);
   eOld = sqlite3PagerGetJournalMode(pPager);
-  if( eNew==PAGER_JOURNALMODE_QUERY ) eNew = eOld;
+  if( eNew==PAGER_JOURNALMODE_QUERY ){
+    eNew = eOld;
+  }else if( eNew!=PAGER_JOURNALMODE_WAL ){
+    sqlite3BtreeNoDefaultWal(pBt);
+  }
   assert( sqlite3BtreeHoldsMutex(pBt) );
   if( !sqlite3PagerOkToChangeJournalMode(pPager) ) eNew = eOld;
 

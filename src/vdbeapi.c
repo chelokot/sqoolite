@@ -851,6 +851,9 @@ static int sqlite3Step(Vdbe *p){
 
   assert(p);
   db = p->db;
+#ifndef SQLITE_OMIT_CONCURRENT
+  if( p->pReplaySpool && sqlite3ReplaySpoolNext(p, &rc) ) return rc;
+#endif
   if( p->eVdbeState!=VDBE_RUN_STATE ){
     restart_step:
     if( p->eVdbeState==VDBE_READY_STATE ){
@@ -983,21 +986,15 @@ end_of_step:
 }
 
 /*
-** This is the top-level implementation of sqlite3_step().  Call
-** sqlite3Step() to do most of the work.  If a schema error occurs,
-** call sqlite3Reprepare() and try again.
+** Call sqlite3Step() to run statement v.  If a schema error occurs, call
+** sqlite3Reprepare() and try again.
 */
-int sqlite3_step(sqlite3_stmt *pStmt){
+int sqlite3VdbeStep(Vdbe *v){
   int rc = SQLITE_OK;      /* Result from sqlite3Step() */
-  Vdbe *v = (Vdbe*)pStmt;  /* the prepared statement */
   int cnt = 0;             /* Counter to prevent infinite loop of reprepares */
-  sqlite3 *db;             /* The database connection */
+  sqlite3 *db = v->db;     /* The database connection */
 
-  if( vdbeSafetyNotNull(v) ){
-    return SQLITE_MISUSE_BKPT;
-  }
-  db = v->db;
-  sqlite3_mutex_enter(db->mutex);
+  assert( sqlite3_mutex_held(db->mutex) );
   while( (rc = sqlite3Step(v))==SQLITE_SCHEMA
          && cnt++ < SQLITE_MAX_SCHEMA_RETRY ){
     int savedPc = v->pc;
@@ -1022,7 +1019,7 @@ int sqlite3_step(sqlite3_stmt *pStmt){
       }
       break;
     }
-    sqlite3_reset(pStmt);
+    sqlite3_reset((sqlite3_stmt*)v);
     if( savedPc>=0 ){
       /* Setting minWriteFileFormat to 254 is a signal to the OP_Init and
       ** OP_Trace opcodes to *not* perform SQLITE_TRACE_STMT because it has
@@ -1032,6 +1029,29 @@ int sqlite3_step(sqlite3_stmt *pStmt){
     }
     assert( v->expired==0 );
   }
+  return rc;
+}
+
+/*
+** This is the top-level implementation of sqlite3_step().
+*/
+int sqlite3_step(sqlite3_stmt *pStmt){
+  int rc;                  /* Return code */
+  Vdbe *v = (Vdbe*)pStmt;  /* the prepared statement */
+  sqlite3 *db;             /* The database connection */
+
+  if( vdbeSafetyNotNull(v) ){
+    return SQLITE_MISUSE_BKPT;
+  }
+  db = v->db;
+  sqlite3_mutex_enter(db->mutex);
+#ifndef SQLITE_OMIT_CONCURRENT
+  if( db->pReplay && db->nVdbeExec==0 ){
+    rc = sqlite3ReplayStep(v);
+    if( db->mallocFailed ) v->rc = rc = sqlite3ApiExit(db, SQLITE_NOMEM_BKPT);
+  }else
+#endif
+  rc = sqlite3VdbeStep(v);
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }
@@ -2201,6 +2221,9 @@ int sqlite3_stmt_explain(sqlite3_stmt *pStmt, int eMode){
 */
 int sqlite3_stmt_busy(sqlite3_stmt *pStmt){
   Vdbe *v = (Vdbe*)pStmt;
+#ifndef SQLITE_OMIT_CONCURRENT
+  if( v!=0 && v->pReplaySpool ) return 1;
+#endif
   return v!=0 && v->eVdbeState==VDBE_RUN_STATE;
 }
 

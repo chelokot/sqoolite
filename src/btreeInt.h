@@ -478,6 +478,7 @@ struct BtShared {
 #define BTS_NO_WAL           0x0020   /* Do not open write-ahead-log files */
 #define BTS_EXCLUSIVE        0x0040   /* pWriter has an exclusive lock */
 #define BTS_PENDING          0x0080   /* Waiting for read-locks to clear */
+#define BTS_NO_DFLT_WAL      0x0100   /* New database not in WAL mode */
 
 /*
 ** An instance of the following structure is used to hold information

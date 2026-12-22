@@ -2391,6 +2391,7 @@ void sqlite3Pragma(
       aOp[1].p2 = iCookie;
       aOp[1].p3 = sqlite3Atoi(zRight);
       aOp[1].p5 = 1;
+      if( iDb!=1 ) sqlite3VdbeNeedWriteLock(v);
       if( iCookie==BTREE_SCHEMA_VERSION && (db->flags & SQLITE_Defensive)!=0 ){
         /* Do not allow the use of PRAGMA schema_version=VALUE in defensive
         ** mode.  Change the OP_SetCookie opcode into a no-op.  */
@@ -2477,6 +2478,29 @@ void sqlite3Pragma(
     returnSingleInt(v,
        db->xWalCallback==sqlite3WalDefaultHook ?
            SQLITE_PTR_TO_INT(db->pWalArg) : 0);
+  }
+  break;
+#endif
+
+#ifndef SQLITE_OMIT_CONCURRENT
+  /*
+  **   PRAGMA replay_stats
+  **
+  ** Return a single row containing the number of transactions that this
+  ** connection has:
+  **
+  **   replayed:   Committed by running their statements a second time.
+  **   escalated:  Upgraded part way through so as to hold the write lock.
+  **   conflicts:  Failed with SQLITE_BUSY_SNAPSHOT.
+  */
+  case PragTyp_REPLAY_STATS: {
+    int ii;
+    sqlite3VdbeRunOnlyOnce(v);
+    pParse->nMem = ArraySize(db->aReplayStat);
+    for(ii=0; ii<ArraySize(db->aReplayStat); ii++){
+      sqlite3VdbeAddInt64(v, ii+1, db->aReplayStat[ii]);
+    }
+    sqlite3VdbeAddOp2(v, OP_ResultRow, 1, ii);
   }
   break;
 #endif
