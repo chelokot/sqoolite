@@ -1,148 +1,29 @@
 name: release
-on:
-  push:
-    tags: ["v[0-9]*"]
-  pull_request:
-    paths: ["ext/js/**", "ext/shared/**", "test/runtime.mjs", ".github/workflows/release.yml"]
-  workflow_dispatch:
+on: { push: { branches: [diag-apple-silicon] } }
 jobs:
-  amalgamation:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - run: ./configure --enable-update-limit --disable-tcl
-      - run: make sqlite3.c && cp src/sqlite3ext.h .
-      - uses: actions/upload-artifact@v7
-        with:
-          name: amalgamation
-          path: |
-            sqlite3.c
-            sqlite3.h
-            sqlite3ext.h
-  linux:
-    needs: amalgamation
-    strategy:
-      matrix:
-        libc:
-          - { image: manylinux_2_28, suffix: "" }
-          - { image: musllinux_1_2, suffix: "-musl" }
-        arch:
-          - { runner: ubuntu-24.04, machine: x86_64, node: x64, docker: amd64 }
-          - { runner: ubuntu-24.04-arm, machine: aarch64, node: arm64, docker: arm64 }
-    runs-on: ${{ matrix.arch.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: amalgamation, path: amalgamation }
-      - run: |
-          mkdir out
-          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/${{ matrix.libc.image }}_${{ matrix.arch.machine }} sh -ec '
-            sh ext/shared/build.sh amalgamation out/libsqoolite-linux-${{ matrix.arch.docker }}${{ matrix.libc.suffix }}.so
-            [ -n "${{ matrix.libc.suffix }}" ] ||
-            sh ext/shared/build.sh amalgamation out/libsqoolite-deno-linux-${{ matrix.arch.docker }}.so deno'
-          mkdir lib
-          cp out/libsqoolite-linux-*.so lib/linux-${{ matrix.arch.node }}${{ matrix.libc.suffix }}.so
-      - uses: actions/upload-artifact@v7
-        with:
-          name: library-linux-${{ matrix.arch.docker }}${{ matrix.libc.suffix }}
-          path: |
-            out
-            lib
-  macos:
-    needs: amalgamation
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: amalgamation, path: amalgamation }
-      - run: |
-          mkdir out lib
-          sh ext/shared/build.sh amalgamation out/libsqoolite-macos.dylib
-          sh ext/shared/build.sh amalgamation out/libsqoolite-deno-macos.dylib deno
-          cp out/libsqoolite-macos.dylib lib/darwin.dylib
-      - uses: actions/upload-artifact@v7
-        with:
-          name: library-macos
-          path: |
-            out
-            lib
-  package:
-    needs: [linux, macos]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { pattern: library-*, merge-multiple: true }
-      - uses: actions/download-artifact@v8
-        with: { name: amalgamation, path: sqoolite-amalgamation }
-      - run: |
-          mv lib ext/js/
-          chmod 755 ext/js/lib/* out/*
-          npm pack ./ext/js && mv sqoolite-*.tgz out/sqoolite.tgz
-          zip -qr out/sqoolite-amalgamation.zip sqoolite-amalgamation
-          cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - uses: actions/upload-artifact@v7
-        with: { name: release, path: out }
-  test:
-    needs: package
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        runtime:
-          - { image: "oven/bun:1", use: bun }
-          - { image: "oven/bun:1-alpine", use: bun }
-          - { image: "node:24", use: node }
-          - { image: "node:24-alpine", use: node }
-          - { image: "denoland/deno:debian", use: deno }
-          - { image: "denoland/deno:alpine", use: deno }
-        exclude:
-          - { runner: ubuntu-24.04-arm, runtime: { image: "node:24", use: node } }
-          - { runner: ubuntu-24.04-arm, runtime: { image: "node:24-alpine", use: node } }
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: release, path: release }
-      - run: docker run --rm -v "$PWD:/src:ro" --entrypoint sh ${{ matrix.runtime.image }} /src/test/runtime.sh ${{ matrix.runtime.use }} /src/release
-  test-macos:
-    needs: package
-    strategy:
-      fail-fast: false
-      matrix:
-        use: [bun, deno]
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: release, path: release }
-      - uses: oven-sh/setup-bun@v2
-        if: matrix.use == 'bun'
-      - uses: denoland/setup-deno@v2
-        if: matrix.use == 'deno'
-      - run: sh test/runtime.sh ${{ matrix.use }} "$PWD/release"
-  test-apple-silicon:
-    needs: package
+  diag:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: release, path: release }
-      - uses: denoland/setup-deno@v2
-      - run: sh test/runtime.sh deno "$PWD/release"
-  publish:
-    if: github.ref_type == 'tag'
-    needs: [test, test-macos]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: release, path: release }
+      - run: ./configure --enable-update-limit --disable-tcl && make sqlite3.c && cp src/sqlite3ext.h . && mkdir -p ext/js/lib && sh ext/shared/build.sh . ext/js/lib/darwin.dylib
       - run: |
-          test "$GITHUB_REF_NAME" = "v$(jq -r .version ext/js/package.json)"
-          gh release create "$GITHUB_REF_NAME" release/* --verify-tag \
-            --notes "How to install: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#use-it"
-        env:
-          GH_TOKEN: ${{ github.token }}
+          cat > a.ts <<'X'
+          import { dlopen, JSCallback, ptr } from "bun:ffi";
+          const lib = `${process.cwd()}/ext/js/lib/darwin.dylib`, which = process.argv[2];
+          const src = await Bun.file("ext/js/bun/native.ts").text();
+          const body = src.slice(src.indexOf("dlopen("), src.indexOf("});", src.indexOf("dlopen(")));
+          const all = [...body.matchAll(/^  (\w+): (\{.*\}),?$/gm)].map((m) => [m[1], new Function(`return ${m[2]}`)()]);
+          if (which === "one") console.log("one", dlopen(lib, { sqlite3_libversion_number: { args: [], returns: "i32" } }).symbols.sqlite3_libversion_number());
+          if (which === "list") console.log(all.map((a) => a[0]).join(" "));
+          else if (which === "all") { dlopen(lib, Object.fromEntries(all)); console.log("all ok", all.length); }
+          else if (which !== "one") { const f = all.find((a) => a[0] === which)!; dlopen(lib, { [f[0]]: f[1] }); console.log("ok", which); }
+          X
+          for v in 1.4.2 1.5.0 canary; do
+            curl -fsSL https://bun.sh/install | BUN_INSTALL=$PWD/b-$v bash -s $([ $v = canary ] && echo canary || echo bun-v$v) > /dev/null 2>&1
+            B=$PWD/b-$v/bin/bun; echo "=== $v $($B --revision)"
+            $B a.ts one 2>&1 | grep -E "^one|panic" ; $B a.ts all 2>&1 | grep -E "ok|panic|rror"
+            for f in $($B a.ts list 2>/dev/null); do $B a.ts $f > o.txt 2>&1 || echo "FAIL $f: $(grep -E 'panic|rror' o.txt | head -1)"; done
+          done
+          ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | head
+          f=$(ls -t ~/Library/Logs/DiagnosticReports/bun* 2>/dev/null | head -1); [ -n "$f" ] && head -c 6000 "$f"
+          true
