@@ -575,7 +575,7 @@ void sqlite3ReplayClose(sqlite3 *db){
 
 static void replayQueueBegin(ReplayLog*);
 static void replayQueueEnd(sqlite3*, int bCommit, int bConflict);
-static void replayQueueCommit(ReplayLog*);
+static void replayQueueCommit(sqlite3*);
 static void replayQueueWrite(ReplayLog*, Vdbe*);
 static int replayQueue(sqlite3*, Vdbe*, ReplayRead**, char**);
 static void replayQueueResult(sqlite3*, Vdbe*, int, ReplayRead*);
@@ -1228,7 +1228,7 @@ static int replayCommit(sqlite3 *db, Vdbe *v){
   int bReplay = (p->eState==REPLAY_STALLED);
   if( !bReplay ){
     replayDrain(db, v, 1);
-    replayQueueCommit(p);
+    replayQueueCommit(db);
     rc = sqlite3VdbeStep(v);
     bReplay = (rc & 0xff)==SQLITE_BUSY
            && v->rc==SQLITE_BUSY_SNAPSHOT
@@ -1760,6 +1760,10 @@ int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
 ** cost of switching between processes. */
 #define QUEUE_USTURN  1000
 
+/* Longest time to sleep in one go (in us). The longer a process has been waiting
+** the longer it sleeps, as then there are likely to be many others. */
+#define QUEUE_USSLEEP 2000
+
 /* Longest time to wait (in ms) while there might be others waiting for us */
 #define QUEUE_MXNESTED  50
 
@@ -1957,7 +1961,7 @@ static int queueAcquire(sqlite3 *db, RowidSeq *pSeq, u16 iQueue, int msWait,
       __atomic_compare_exchange_n(pEntry, &x, x | QUEUE_WAITING, 0,
                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     }
-    sqlite3OsSleep(db->pVfs, nTry<16 ? 50 : 250);
+    sqlite3OsSleep(db->pVfs, (int)MAX(50, MIN((iNow-iStart)/8, QUEUE_USSLEEP)));
     nTry++;
   }
 }
@@ -1998,12 +2002,25 @@ static int queueForWriteLock(sqlite3 *db, Vdbe *v){
 
 /*
 ** The application has finished with the transaction, and it is about to be
-** committed.
+** committed. If there was contention recently then wait for others that are
+** doing the same. This takes fewer system calls than trying to obtain the write
+** lock time and again.
 */
-static void replayQueueCommit(ReplayLog *p){
+static void replayQueueCommit(sqlite3 *db){
+#if REPLAY_QUEUE
+  ReplayLog *p = db->pReplay;
   i64 us = queueTime() - p->iStart;
   p->nShort = us<QUEUE_USSHORT ? p->nShort+1 : 0;
-  if( p->nContend>0 ) p->nContend--;
+  if( p->nContend>0 ){
+    p->nContend--;
+    if( p->bShortHeld==0 && p->iFirstSql ){
+      int eGot = queueAcquire(db, db->aDb[0].pRowidSeq, QUEUE_SHORT,
+                              db->busyTimeout, QUEUE_MXTURN);
+      p->bShortHeld = eGot>0;
+      if( eGot==2 ) p->nContend = QUEUE_NCONTEND;
+    }
+  }
+#endif
 }
 
 /*
