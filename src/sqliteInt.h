@@ -1849,6 +1849,7 @@ struct sqlite3 {
   u64 nSpill;                   /* TEMP content spilled to disk */
 #ifndef SQLITE_OMIT_CONCURRENT
   ReplayLog *pReplay;           /* Log of current transaction, or NULL */
+  ReplayLog *pReplayIdle;       /* Log for use by the next transaction */
   u32 nReplayTx;                /* Number of transactions logged */
   i64 aReplayStat[3];           /* Values for "PRAGMA replay_stats" */
 #endif
@@ -5362,6 +5363,7 @@ void sqlite3FastRandomness(FastPrng*, int N, void *P);
 #ifndef SQLITE_OMIT_CONCURRENT
 int sqlite3ReplayBegin(sqlite3*, int bExplicit);
 void sqlite3ReplayEnd(sqlite3*, int bCommit);
+void sqlite3ReplayClose(sqlite3*);
 void sqlite3ReplayDisable(sqlite3*);
 int sqlite3ReplayDirectAccess(sqlite3*, int bWrite);
 void sqlite3ReplayObserve(sqlite3*, int bChanges);
@@ -5371,6 +5373,7 @@ void sqlite3RowidSeqClose(sqlite3*, Db*);
 #else
 # define sqlite3ReplayBegin(db,b) 0
 # define sqlite3ReplayEnd(db,b)
+# define sqlite3ReplayClose(db)
 # define sqlite3ReplayDisable(db)
 # define sqlite3ReplayDirectAccess(db,b) SQLITE_OK
 # define sqlite3RowidSeqClose(db,pDb)

@@ -1431,6 +1431,7 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
 
   /* Free any outstanding Savepoint structures. */
   sqlite3CloseSavepoints(db);
+  sqlite3ReplayClose(db);
 
   /* Close all database connections */
   for(j=0; j<db->nDb; j++){

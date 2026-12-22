@@ -6670,6 +6670,7 @@ int sqlite3PagerExclusiveLock(Pager *pPager, PgHdr *pPage1, Pgno *piConflict){
 */
 int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage *pPage1){
   int rc;
+  int bChanged = 0;
 
   assert( pPager->pWal && pPager->pAllRead );
 
@@ -6678,8 +6679,10 @@ int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage *pPage1){
   ** been committed by other connections since. */
   sqlite3PcacheTruncate(pPager->pPCache, pPager->dbSize);
 
-  rc = sqlite3WalUpgradeSnapshot(pPager->pWal);
-  if( rc==SQLITE_OK ){
+  /* Page 1 need not be read again if it is clean and there is no newer
+  ** snapshot. */
+  rc = sqlite3WalUpgradeSnapshot(pPager->pWal, &bChanged);
+  if( rc==SQLITE_OK && (bChanged || sqlite3PagerIswriteable(pPage1)) ){
     rc = readDbPage(pPage1);
   }
 

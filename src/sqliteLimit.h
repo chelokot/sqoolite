@@ -193,6 +193,16 @@
 #endif
 
 /*
+** A new reader advances one of the read-marks of the wal-index if they are
+** all more than this many frames behind. Doing so for every transaction would
+** require two additional system calls. If some reader does use a mark that is
+** behind then a checkpoint might leave that many frames for the next one.
+*/
+#ifndef SQLITE_WAL_READMARK_LAG
+# define SQLITE_WAL_READMARK_LAG 64
+#endif
+
+/*
 ** The default number of frames to accumulate in the log file before
 ** checkpointing the database in WAL mode.
 */

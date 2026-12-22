@@ -525,6 +525,8 @@ struct Wal {
   u8 ckptLock;               /* True if holding a checkpoint lock */
   u8 readOnly;               /* WAL_RDWR, WAL_RDONLY, or WAL_SHM_RDONLY */
   u8 truncateOnCommit;       /* True to truncate WAL file on commit */
+  u8 *aFrameBuf;             /* Buffer used to combine writes of frames */
+  int nFrameBuf;             /* Size of aFrameBuf[] in bytes */
   u8 syncHeader;             /* Fsync the WAL header if true */
   u8 padToSectorBoundary;    /* Pad transactions out to the next sector */
   u8 bShmUnreliable;         /* SHM content is read-only and unreliable */
@@ -2655,6 +2657,7 @@ int sqlite3WalClose(
       sqlite3EndBenignMalloc();
     }
     WALTRACE(("WAL%p: closed\n", pWal));
+    sqlite3_free(pWal->aFrameBuf);
     sqlite3_free((void *)pWal->apWiData);
     sqlite3_free(pWal);
   }
@@ -3294,7 +3297,7 @@ static int walTryBeginRead(Wal *pWal, int *pChanged, int useWal, int *pCnt){
     }
 
     if( (pWal->readOnly & WAL_SHM_RDONLY)==0 ){
-      if( mxReadMark<mxFrame || mxI==0 ){
+      if( mxReadMark+SQLITE_WAL_READMARK_LAG<mxFrame || mxI==0 ){
         for(i=1; i<WAL_NREADER; i++){
           rc = walLockExclusive(pWal, WAL_READ_LOCK(i), 1);
           if( rc==SQLITE_OK ){
@@ -4066,14 +4069,18 @@ int sqlite3WalLockForCommit(
 ** (even if the CONCURRENT transaction ran against an older snapshot).
 **
 ** SQLITE_OK is returned if successful, or an SQLite error code otherwise.
+** *pbChanged is set to true if there is a difference between the two
+** snapshots.
 */
-int sqlite3WalUpgradeSnapshot(Wal *pWal){
+int sqlite3WalUpgradeSnapshot(Wal *pWal, int *pbChanged){
   int rc = SQLITE_OK;
   assert( pWal->writeLock );
 
   SEH_TRY {
+    void *pHdr = (void*)walIndexHdr(pWal);
     assert( (int)pWal->szPage==walPagesize(pWal) );
-    memcpy(&pWal->hdr, (void*)walIndexHdr(pWal), sizeof(WalIndexHdr));
+    *pbChanged = memcmp(&pWal->hdr, pHdr, sizeof(WalIndexHdr))!=0;
+    memcpy(&pWal->hdr, pHdr, sizeof(WalIndexHdr));
     assert( (int)pWal->szPage==walPagesize(pWal) || pWal->szPage==0 );
     pWal->szPage = walPagesize(pWal);
 
@@ -4287,7 +4294,24 @@ typedef struct WalWriter {
   sqlite3_int64 iSyncPoint;    /* Fsync at this offset */
   int syncFlags;               /* Flags for the fsync */
   int szPage;                  /* Size of one page */
+  int nBuf;                    /* Bytes of data in pWal->aFrameBuf[] */
+  sqlite3_int64 iBufOff;       /* File offset of first byte in aFrameBuf[] */
 } WalWriter;
+
+/* The most data to combine into a single write. */
+#define WAL_FRAMEBUF_SIZE 66000
+
+/*
+** Write out the content of the buffer.
+*/
+static int walFlushFrames(WalWriter *p){
+  int rc = SQLITE_OK;
+  if( p->nBuf>0 ){
+    rc = sqlite3OsWrite(p->pFd, p->pWal->aFrameBuf, p->nBuf, p->iBufOff);
+    p->nBuf = 0;
+  }
+  return rc;
+}
 
 /*
 ** Write iAmt bytes of content into the WAL file beginning at iOffset.
@@ -4333,6 +4357,19 @@ static int walWriteOneFrame(
   u8 aFrame[WAL_FRAME_HDRSIZE];   /* Buffer to assemble frame-header in */
   pData = pPage->pData;
   walEncodeFrame(p->pWal, pPage->pgno, nTruncate, pData, aFrame);
+  if( p->iSyncPoint==0 && p->pWal->aFrameBuf ){
+    /* Combine frames so that they are written using fewer system calls. */
+    u8 *a = p->pWal->aFrameBuf;
+    int szFrame = p->szPage+WAL_FRAME_HDRSIZE;
+    rc = SQLITE_OK;
+    if( p->nBuf+szFrame>p->pWal->nFrameBuf ) rc = walFlushFrames(p);
+    if( p->nBuf==0 ) p->iBufOff = iOffset;
+    assert( p->iBufOff+p->nBuf==iOffset );
+    memcpy(&a[p->nBuf], aFrame, WAL_FRAME_HDRSIZE);
+    memcpy(&a[p->nBuf+WAL_FRAME_HDRSIZE], pData, p->szPage);
+    p->nBuf += szFrame;
+    return rc;
+  }
   if( iOffset<p->iSyncPoint
    && iOffset+WAL_FRAME_HDRSIZE+p->szPage>=p->iSyncPoint
   ){
@@ -4404,6 +4441,26 @@ static int walRewriteChecksums(Wal *pWal, u32 iLast){
 
   sqlite3_free(aBuf);
   return rc;
+}
+
+/*
+** Ensure that buffer pWal->aFrameBuf[] is large enough for the frames of a
+** typical transaction. pList is the list of pages to be written. If there is
+** not enough memory then the frames are written one at a time.
+*/
+static void walAllocFrameBuffer(Wal *pWal, PgHdr *pList, int szFrame){
+  int nReq = 0;
+  for(; pList && nReq+szFrame<=WAL_FRAMEBUF_SIZE; pList=pList->pDirty){
+    nReq += szFrame;
+  }
+  if( nReq<szFrame ) nReq = szFrame;
+  if( nReq>pWal->nFrameBuf ){
+    sqlite3BeginBenignMalloc();
+    sqlite3_free(pWal->aFrameBuf);
+    pWal->aFrameBuf = (u8*)sqlite3_malloc(nReq);
+    pWal->nFrameBuf = pWal->aFrameBuf ? nReq : 0;
+    sqlite3EndBenignMalloc();
+  }
 }
 
 /*
@@ -4508,8 +4565,10 @@ static int walFrames(
   w.iSyncPoint = 0;
   w.syncFlags = sync_flags;
   w.szPage = szPage;
+  w.nBuf = 0;
   iOffset = walFrameOffset(iFrame+1, szPage);
   szFrame = szPage + WAL_FRAME_HDRSIZE;
+  walAllocFrameBuffer(pWal, pList, szFrame);
 
   /* Write all frames into the log file exactly once */
   for(p=pList; p; p=p->pDirty){
@@ -4546,6 +4605,8 @@ static int walFrames(
     iOffset += szFrame;
     p->flags |= PGHDR_WAL_APPEND;
   }
+  rc = walFlushFrames(&w);
+  if( rc ) return rc;
 
   /* Recalculate checksums within the wal file if required. */
   if( isCommit && pWal->iReCksum ){

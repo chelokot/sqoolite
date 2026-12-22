@@ -143,7 +143,7 @@ int sqlite3WalLockForCommit(Wal *pWal, PgHdr *pPg, Bitvec *pRead, Pgno*);
 
 /* Upgrade the state of the client to take into account changes written
 ** by other connections */
-int sqlite3WalUpgradeSnapshot(Wal *pWal);
+int sqlite3WalUpgradeSnapshot(Wal *pWal, int *pbChanged);
 
 /* Return the change counter belonging to the current snapshot */
 u32 sqlite3WalChange(Wal *pWal);

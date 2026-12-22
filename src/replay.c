@@ -41,9 +41,10 @@
 ** that insert into the same table would normally both be assigned the rowid
 ** following the largest one in their snapshot, and so the transaction that
 ** commits last would observe a different rowid when replayed. To avoid this
-** connections coordinate using a small file named "<database>-ids". The file
-** is purely advisory. If it is missing, stale or damaged then some extra
-** conflicts or gaps in the sequence of rowids might result, but nothing else.
+** connections coordinate using shared memory that belongs to a small file named
+** "<database>-ids". Its content is purely advisory. If it is missing, stale or
+** damaged then some extra conflicts or gaps in the sequence of rowids might
+** result, but nothing else.
 */
 #include "sqliteInt.h"
 #include "vdbeInt.h"
@@ -58,13 +59,41 @@
 # define SQLITE_REPLAY_LIMIT (32*1024*1024)
 #endif
 
+typedef struct ReplayBlock ReplayBlock;
 typedef struct ReplayRowid ReplayRowid;
 typedef struct ReplayRun ReplayRun;
 typedef struct ReplaySpool ReplaySpool;
 typedef struct ReplaySql ReplaySql;
 typedef struct ReplayStep ReplayStep;
+typedef struct ReplayVar ReplayVar;
 typedef struct RowidRange RowidRange;
 typedef struct RowidSlot RowidSlot;
+
+/*
+** Everything in the log other than the two arrays is allocated from a list of
+** blocks, each twice the size of the last. The largest is kept for use by the
+** next transaction.
+*/
+struct ReplayBlock {
+  ReplayBlock *pNext;             /* Next block, which is half the size */
+  i64 nByte;                      /* Bytes of space following this object */
+};
+#define REPLAY_BLOCKSIZE 2000     /* Size of first block */
+#define REPLAY_KEEP      65536    /* Largest object to keep when idle */
+
+/*
+** A copy of the value of a bound parameter.
+*/
+struct ReplayVar {
+  u16 flags;                      /* MEM_* flags */
+  u8 enc;                         /* Encoding of string */
+  int n;                          /* Bytes at u.z, or zeroes if MEM_Zero */
+  union {
+    double r;
+    i64 i;
+    const char *z;
+  } u;
+};
 
 /*
 ** The text of an SQL statement. Successive runs of the same prepared
@@ -93,7 +122,7 @@ struct ReplayRowid {
 */
 struct ReplayRun {
   ReplaySql *pSql;                /* SQL text */
-  Mem *aVar;                      /* Copies of bound parameters */
+  ReplayVar *aVar;                /* Copies of bound parameters */
   int nVar;                       /* Size of aVar[] */
   int nId, nIdAlloc;              /* Used and allocated size of aId[] */
   ReplayRowid *aId;              /* Rowids assigned by this run */
@@ -128,12 +157,15 @@ struct ReplayStep {
 struct ReplayLog {
   u8 eState;                      /* REPLAY_* value */
   u8 bDraining;                   /* Rows are being read ahead of COMMIT */
+  u8 bReadTxn;                    /* A read transaction has been opened */
   u32 iTx;                        /* Identifies this transaction */
   int nRun, nRunAlloc;            /* Used and allocated size of aRun[] */
   int nStep, nStepAlloc;          /* Used and allocated size of aStep[] */
   ReplayRun *aRun;                /* Statement runs, in order of first step */
   ReplayStep *aStep;              /* Steps, in the order performed */
   ReplaySql *pSql;                /* List of SQL statements */
+  ReplayBlock *pBlock;            /* List of blocks of memory */
+  i64 iFree;                      /* Offset of free space in pBlock */
   int iCur;                       /* Run now being stepped, or -1 */
   i64 iTime;                      /* Time for the step being replayed */
   i64 nByte;                      /* Approximate size of log in bytes */
@@ -191,14 +223,14 @@ static void replayHashInit(ReplayLog *p){
   p->aHash[2] = p->aKey[0] ^ (((u64)0x6c796765)<<32 | 0x6e657261);
   p->aHash[3] = p->aKey[1] ^ (((u64)0x74656462)<<32 | 0x79746573);
 }
-static u64 replayHashFinal(ReplayLog *p){
-  u64 v[4];
-  memcpy(v, p->aHash, sizeof(v));
-  v[2] ^= 0xff;
-  replaySipRound(v);
-  replaySipRound(v);
-  replaySipRound(v);
-  return v[0] ^ v[1] ^ v[2] ^ v[3];
+
+/*
+** Return a summary of the digest. This is good enough to identify the first
+** statement that returned something else. That everything is the same is
+** determined by comparing the whole of ReplayLog.aHash[].
+*/
+static u64 replayHashSummary(ReplayLog *p){
+  return p->aHash[0] ^ p->aHash[1] ^ p->aHash[2] ^ p->aHash[3];
 }
 
 /*
@@ -241,15 +273,15 @@ static void replayHashMem(ReplayLog *p, const Mem *pMem){
 */
 static void replayHashStep(sqlite3 *db, Vdbe *v, int rc){
   ReplayLog *p = db->pReplay;
-  replayHashInt(p, (u64)db->errCode);
   if( rc==SQLITE_ROW ){
     int i;
-    replayHashInt(p, v->nResColumn);
+    replayHashInt(p, ((u64)db->errCode<<32) | v->nResColumn);
     for(i=0; i<v->nResColumn; i++){
       replayHashMem(p, &v->pResultRow[i]);
     }
-  }else if( !v->readOnly ){
-    replayHashInt(p, (u64)db->nChange);
+  }else{
+    u64 nChange = v->readOnly ? 0 : (u64)db->nChange;
+    replayHashInt(p, ((u64)db->errCode<<32) ^ nChange);
   }
 }
 
@@ -307,31 +339,124 @@ static int replayMemCopy(sqlite3 *db, Mem *pTo, const Mem *pFrom){
 }
 
 /*
-** Free the contents of the log, but not the log itself.
+** Allocate nByte bytes that remain valid until the log is cleared.
+*/
+static void *replayAlloc(sqlite3 *db, i64 nByte){
+  ReplayLog *p = db->pReplay;
+  void *pRet;
+  nByte = ROUND8(nByte);
+  if( p->pBlock==0 || p->iFree+nByte>p->pBlock->nByte ){
+    i64 nNew = p->pBlock ? p->pBlock->nByte*2 : REPLAY_BLOCKSIZE;
+    ReplayBlock *pNew;
+    while( nNew<nByte ) nNew = nNew*2;
+    pNew = (ReplayBlock*)sqlite3DbMallocRaw(db, sizeof(ReplayBlock)+nNew);
+    if( pNew==0 ) return 0;
+    pNew->pNext = p->pBlock;
+    pNew->nByte = nNew;
+    p->pBlock = pNew;
+    p->iFree = 0;
+  }
+  pRet = &((u8*)&p->pBlock[1])[p->iFree];
+  p->iFree += nByte;
+  p->nByte += nByte;
+  return pRet;
+}
+
+/*
+** Initialize pTo to be a copy of bound parameter pFrom.
+*/
+static int replayVarCopy(sqlite3 *db, ReplayVar *pTo, const Mem *pFrom){
+  int f = pFrom->flags;
+  pTo->flags = f & (MEM_Null|MEM_Str|MEM_Int|MEM_Real|MEM_Blob|MEM_Zero);
+  pTo->enc = pFrom->enc;
+  if( f & (MEM_Str|MEM_Blob) ){
+    char *z;
+    if( f & MEM_Zero ){
+      assert( pFrom->n==0 );
+      pTo->n = pFrom->u.nZero;
+      return SQLITE_OK;
+    }
+    z = (char*)replayAlloc(db, pFrom->n);
+    if( z==0 ) return SQLITE_NOMEM_BKPT;
+    memcpy(z, pFrom->z, pFrom->n);
+    pTo->n = pFrom->n;
+    pTo->u.z = z;
+  }else if( f & MEM_IntReal ){
+    pTo->flags = MEM_Real;
+    pTo->u.r = (double)pFrom->u.i;
+  }else if( f & MEM_Int ){
+    pTo->u.i = pFrom->u.i;
+  }else{
+    pTo->u.r = (f & MEM_Real) ? pFrom->u.r : 0.0;
+  }
+  return SQLITE_OK;
+}
+
+/*
+** Bind value pVar to parameter i of statement pStmt.
+*/
+static int replayVarBind(sqlite3_stmt *pStmt, int i, const ReplayVar *pVar){
+  if( pVar->flags & MEM_Null ) return sqlite3_bind_null(pStmt, i);
+  if( pVar->flags & MEM_Zero ) return sqlite3_bind_zeroblob(pStmt, i, pVar->n);
+  if( pVar->flags & MEM_Str ){
+    return sqlite3_bind_text64(pStmt, i, pVar->u.z, (u64)pVar->n,
+                               SQLITE_STATIC, pVar->enc);
+  }
+  if( pVar->flags & MEM_Blob ){
+    return sqlite3_bind_blob(pStmt, i, pVar->u.z, pVar->n, SQLITE_STATIC);
+  }
+  if( pVar->flags & MEM_Int ) return sqlite3_bind_int64(pStmt, i, pVar->u.i);
+  return sqlite3_bind_double(pStmt, i, pVar->u.r);
+}
+
+/*
+** Discard the contents of the log, but not the log itself. Memory that the
+** next transaction is likely to need is kept.
 */
 static void replayClear(sqlite3 *db, ReplayLog *p){
-  int i;
-  ReplaySql *pSql, *pNext;
-  for(i=0; i<p->nRun; i++){
-    ReplayRun *pRun = &p->aRun[i];
-    assert( pRun->pStmt==0 );
-    replayFreeMemArray(db, pRun->aVar, pRun->nVar);
-    sqlite3DbFree(db, pRun->aId);
+  ReplayBlock *pBlock = p->pBlock;
+  if( pBlock && pBlock->nByte>REPLAY_KEEP ){
+    p->pBlock = 0;
+  }else if( pBlock ){
+    pBlock = pBlock->pNext;
+    p->pBlock->pNext = 0;
   }
-  for(pSql=p->pSql; pSql; pSql=pNext){
-    pNext = pSql->pNext;
-    assert( pSql->pStmt==0 );
-    sqlite3DbFree(db, pSql);
+  while( pBlock ){
+    ReplayBlock *pNext = pBlock->pNext;
+    sqlite3DbFree(db, pBlock);
+    pBlock = pNext;
   }
-  sqlite3DbFree(db, p->aRun);
-  sqlite3DbFree(db, p->aStep);
-  p->aRun = 0;
-  p->aStep = 0;
+  if( p->nRunAlloc*(i64)sizeof(ReplayRun)>REPLAY_KEEP ){
+    sqlite3DbFree(db, p->aRun);
+    p->aRun = 0;
+    p->nRunAlloc = 0;
+  }
+  if( p->nStepAlloc*(i64)sizeof(ReplayStep)>REPLAY_KEEP ){
+    sqlite3DbFree(db, p->aStep);
+    p->aStep = 0;
+    p->nStepAlloc = 0;
+  }
+  p->iFree = 0;
   p->pSql = 0;
-  p->nRun = p->nRunAlloc = 0;
-  p->nStep = p->nStepAlloc = 0;
+  p->nRun = 0;
+  p->nStep = 0;
   p->nByte = 0;
   p->iCur = -1;
+}
+
+/*
+** Free the log kept for use by the next transaction.
+*/
+void sqlite3ReplayClose(sqlite3 *db){
+  ReplayLog *p = db->pReplayIdle;
+  if( p ){
+    replayClear(db, p);
+    sqlite3DbFree(db, p->pBlock);
+    sqlite3DbFree(db, p->aRun);
+    sqlite3DbFree(db, p->aStep);
+    sqlite3_free(p);
+    db->pReplayIdle = 0;
+  }
 }
 
 /*
@@ -367,10 +492,17 @@ int sqlite3ReplayBegin(sqlite3 *db, int bExplicit){
     return bExplicit ? CONCURRENT_OPEN : CONCURRENT_NONE;
   }
 
-  sqlite3BeginBenignMalloc();
-  p = (ReplayLog*)sqlite3MallocZero(sizeof(ReplayLog));
-  sqlite3EndBenignMalloc();
-  if( p==0 ) return CONCURRENT_NONE;
+  p = db->pReplayIdle;
+  if( p==0 ){
+    sqlite3BeginBenignMalloc();
+    p = (ReplayLog*)sqlite3MallocZero(sizeof(ReplayLog));
+    sqlite3EndBenignMalloc();
+    if( p==0 ) return CONCURRENT_NONE;
+  }
+  db->pReplayIdle = 0;
+  p->eState = REPLAY_RECORD;
+  p->bDraining = 0;
+  p->bReadTxn = 0;
   p->iTx = ++db->nReplayTx;
   p->iCur = -1;
   p->lastRowid = db->lastRowid;
@@ -392,7 +524,7 @@ void sqlite3ReplayEnd(sqlite3 *db, int bCommit){
     sqlite3RowidSeqEnd(db, bCommit);
     if( p ){
       replayClear(db, p);
-      sqlite3_free(p);
+      db->pReplayIdle = p;
       db->pReplay = 0;
     }
   }
@@ -460,7 +592,7 @@ void sqlite3ReplayObserve(sqlite3 *db, int bChanges){
       pStep->iRun = eCounter;
       pStep->nStep = 0;
       pStep->iTime = 0;
-      pStep->iDigest = replayHashFinal(p);
+      pStep->iDigest = replayHashSummary(p);
       p->nByte += sizeof(ReplayStep);
     }
   }
@@ -485,7 +617,7 @@ static int replayAddStep(sqlite3 *db, int iRun, u32 nStep, i64 iTime){
     p->nByte += sizeof(ReplayStep);
   }
   pStep->nStep += nStep;
-  pStep->iDigest = replayHashFinal(p);
+  pStep->iDigest = replayHashSummary(p);
   return SQLITE_OK;
 }
 
@@ -513,14 +645,13 @@ static int replayAddRun(sqlite3 *db, Vdbe *v){
   if( v->iReplayTx!=p->iTx ){
     int nSql = sqlite3Strlen30(v->zSql);
     ReplaySql *pSql;
-    pSql = (ReplaySql*)sqlite3DbMallocRaw(db, SZ_REPLAYSQL(nSql+1));
+    pSql = (ReplaySql*)replayAlloc(db, SZ_REPLAYSQL(nSql+1));
     if( pSql==0 ) return SQLITE_NOMEM_BKPT;
     pSql->pStmt = 0;
     pSql->prepFlags = v->prepFlags & SQLITE_PREPARE_MASK;
     memcpy(pSql->zSql, v->zSql, nSql+1);
     pSql->pNext = p->pSql;
     p->pSql = pSql;
-    p->nByte += SZ_REPLAYSQL(nSql+1);
     v->iReplayTx = p->iTx;
     v->pReplaySql = pSql;
   }
@@ -534,27 +665,15 @@ static int replayAddRun(sqlite3 *db, Vdbe *v){
   pRun->sPrng = db->sPrng;
   p->nByte += sizeof(ReplayRun);
   if( v->nVar>0 ){
-    pRun->aVar = (Mem*)sqlite3DbMallocRaw(db, (u64)v->nVar*sizeof(Mem));
+    pRun->aVar = (ReplayVar*)replayAlloc(db, (i64)v->nVar*sizeof(ReplayVar));
     if( pRun->aVar==0 ) return SQLITE_NOMEM_BKPT;
-    p->nByte += v->nVar*sizeof(Mem);
     for(i=0; rc==SQLITE_OK && i<v->nVar; i++){
-      rc = replayMemCopy(db, &pRun->aVar[i], &v->aVar[i]);
-      p->nByte += pRun->aVar[i].szMalloc;
-      pRun->nVar++;
+      rc = replayVarCopy(db, &pRun->aVar[i], &v->aVar[i]);
     }
+    pRun->nVar = v->nVar;
   }
   v->iReplayRun = p->nRun++;
   return rc;
-}
-
-/*
-** Remove the last run from the log.
-*/
-static void replayPopRun(sqlite3 *db){
-  ReplayLog *p = db->pReplay;
-  ReplayRun *pRun = &p->aRun[--p->nRun];
-  replayFreeMemArray(db, pRun->aVar, pRun->nVar);
-  sqlite3DbFree(db, pRun->aId);
 }
 
 /*
@@ -586,7 +705,7 @@ static int replayOpenRun(sqlite3 *db, ReplayRun *pRun){
                             &pRun->pStmt, 0);
   }
   for(i=0; rc==SQLITE_OK && i<pRun->nVar; i++){
-    rc = sqlite3_bind_value(pRun->pStmt, i+1, &pRun->aVar[i]);
+    rc = replayVarBind(pRun->pStmt, i+1, &pRun->aVar[i]);
   }
   db->sPrng = pRun->sPrng;
   return rc;
@@ -615,15 +734,17 @@ static int replayStatements(sqlite3 *db, char **pzErr){
   ReplayLog *p = db->pReplay;
   ReplaySql *pSql;
   const char *zBad = 0;
+  u64 aHash[4];
   int rc = SQLITE_OK;
   int i;
 
+  memcpy(aHash, p->aHash, sizeof(aHash));
   replayHashInit(p);
   for(i=0; rc==SQLITE_OK && i<p->nStep; i++){
     ReplayStep *pStep = &p->aStep[i];
     if( pStep->iRun<0 ){
       replayHashCounter(db, pStep->iRun);
-      if( replayHashFinal(p)!=pStep->iDigest ){
+      if( replayHashSummary(p)!=pStep->iDigest ){
         zBad = pStep->iRun==REPLAY_ROWID ? "last_insert_rowid()"
                                          : "total_changes()";
         rc = SQLITE_BUSY_SNAPSHOT;
@@ -643,7 +764,7 @@ static int replayStatements(sqlite3 *db, char **pzErr){
             rcStep = sqlite3_step(pRun->pStmt);
             replayHashStep(db, (Vdbe*)pRun->pStmt, rcStep);
           }
-          if( n<pStep->nStep || replayHashFinal(p)!=pStep->iDigest ){
+          if( n<pStep->nStep || replayHashSummary(p)!=pStep->iDigest ){
             rc = rcStep;
           }
         }
@@ -664,6 +785,11 @@ static int replayStatements(sqlite3 *db, char **pzErr){
       zBad = "ROLLBACK";
       rc = SQLITE_BUSY_SNAPSHOT;
     }
+  }
+
+  if( rc==SQLITE_OK && memcmp(aHash, p->aHash, sizeof(aHash))!=0 ){
+    zBad = "the transaction";
+    rc = SQLITE_BUSY_SNAPSHOT;
   }
 
   if( rc==SQLITE_BUSY_SNAPSHOT ){
@@ -1020,12 +1146,13 @@ int sqlite3ReplayStep(Vdbe *v){
     return sqlite3VdbeStep(v);
   }
 
-  bReadTxn = replayHasTxn(db, SQLITE_TXN_READ);
+  if( p->bReadTxn==0 ) p->bReadTxn = (u8)replayHasTxn(db, SQLITE_TXN_READ);
+  bReadTxn = p->bReadTxn;
   if( v->eVdbeState!=VDBE_RUN_STATE ){
     int bEscalate = 0;
     if( p->eState==REPLAY_STALLED || !replayIsRecordable(v) ){
       bEscalate = 1;
-    }else if( replayIsTooLarge(db) ){
+    }else if( (p->nRun & 15)==15 && replayIsTooLarge(db) ){
       if( replayHasTxn(db, SQLITE_TXN_WRITE) ){
         bEscalate = 1;
       }else{
@@ -1058,7 +1185,7 @@ int sqlite3ReplayStep(Vdbe *v){
   ){
     /* This statement was unable to upgrade the read transaction to a write
     ** transaction, and no amount of waiting will change that. */
-    replayPopRun(db);
+    p->nRun--;
     v->iReplayRun = -1;
     sqlite3_reset((sqlite3_stmt*)v);
     rc = replayEscalate(db, v, &zErr);
@@ -1078,24 +1205,29 @@ int sqlite3ReplayStep(Vdbe *v){
 /**************************************************************************
 ** Rowid allocation.
 **
-** The "<database>-ids" file is an array of ROWID_NSLOT RowidSlot structures.
-** The slot used by a table is determined by its root page number. If two
-** tables that are in use at the same time map to the same slot, the only
-** consequence is that there are gaps in the sequence of rowids.
+** Shared memory contains an array of ROWID_NSLOT RowidSlot structures. The
+** slot used by a table is determined by its root page number. If two tables
+** that are in use at the same time map to the same slot, the only consequence
+** is that there are gaps in the sequence of rowids.
 **
-** All connections hold a SHARED lock on the file. A RESERVED lock is held
-** for the short time it takes to read and update a slot. The last connection
-** to close deletes the file. Because all users are on the same host, all
-** values are stored in the native byte order.
+** The "<database>-ids" file is empty. It exists because shared memory has to
+** belong to a file, and so that the last user, which is the one able to obtain
+** an EXCLUSIVE lock, can be identified. All others hold a SHARED lock.
 */
 struct RowidSlot {
   u32 iRoot;                      /* Root page of table */
   u32 nOpen;                      /* Open CONCURRENT transactions using slot */
   u32 iChange;                    /* Slot may be ignored from this commit on */
-  u32 unused;                     /* Padding */
+  u32 bLock;                      /* True while the slot is being updated */
   i64 iNext;                      /* Next unassigned rowid */
 };
 #define ROWID_NSLOT 1024
+
+typedef struct RowidShm RowidShm;
+struct RowidShm {
+  RowidSlot aSlot[ROWID_NSLOT];   /* Rowid allocation */
+};
+#define ROWID_SHMSIZE 32768       /* Size of the shared memory region */
 
 /*
 ** A range of rowids reserved by the current transaction.
@@ -1115,6 +1247,7 @@ struct RowidRange {
 */
 struct RowidSeq {
   sqlite3_file *fd;               /* The "-ids" file. NULL if unavailable */
+  RowidShm *pShm;                 /* Shared memory belonging to fd */
   const char *zFile;              /* Name of file */
   int nRange, nRangeAlloc;        /* Used and allocated size of aRange[] */
   RowidRange *aRange;             /* One entry for each table */
@@ -1122,9 +1255,6 @@ struct RowidSeq {
 
 /* The largest number of rowids reserved by a single request */
 #define ROWID_MXBATCH 1024
-
-/* Return the offset of the slot used by table iRoot */
-#define ROWID_OFFSET(iRoot) ((i64)((iRoot)%ROWID_NSLOT)*(i64)sizeof(RowidSlot))
 
 /*
 ** Obtain a lock of type eLock on the "-ids" file. All locks other than SHARED
@@ -1141,47 +1271,63 @@ static int rowidLock(sqlite3 *db, sqlite3_file *fd, int eLock){
 }
 
 /*
-** Lock the "-ids" file and read the slot for table iRoot. Return true if
-** successful. If so, the caller must call rowidSlotRelease().
+** Lock and return the slot for table iRoot. The caller must subsequently call
+** rowidSlotRelease().
+**
+** A slot is only ever locked for a few instructions. If it remains locked then
+** the process that locked it has died, in which case take over the lock.
 */
-static int rowidSlotAcquire(
-  sqlite3 *db,
-  RowidSeq *pSeq,
-  Pgno iRoot,
-  RowidSlot *pSlot
-){
-  int rc = rowidLock(db, pSeq->fd, RESERVED_LOCK);
-  if( rc!=SQLITE_OK ) return 0;
-  rc = sqlite3OsRead(pSeq->fd, pSlot, sizeof(*pSlot), ROWID_OFFSET(iRoot));
-  if( rc!=SQLITE_OK && rc!=SQLITE_IOERR_SHORT_READ ){
-    sqlite3OsUnlock(pSeq->fd, SHARED_LOCK);
-    return 0;
+static RowidSlot *rowidSlotAcquire(sqlite3 *db, RowidSeq *pSeq, Pgno iRoot){
+  RowidSlot *pSlot = &pSeq->pShm->aSlot[iRoot%ROWID_NSLOT];
+#if SQLITE_ATOMIC_INTRINSICS
+  int nTry = 0;
+  while( __atomic_exchange_n(&pSlot->bLock, 1, __ATOMIC_ACQUIRE) ){
+    if( ++nTry>200 ) break;
+    if( nTry>100 ) sqlite3OsSleep(db->pVfs, 20);
   }
-  return 1;
+#else
+  int nTry = 0;
+  while( nTry++<1000 && sqlite3OsShmLock(pSeq->fd, 0, 1,
+                              SQLITE_SHM_LOCK|SQLITE_SHM_EXCLUSIVE)!=SQLITE_OK
+  ){
+    sqlite3OsSleep(db->pVfs, 20);
+  }
+#endif
+  return pSlot;
 }
 
 /*
-** Write slot pSlot to the file and release the lock.
+** Unlock slot pSlot.
 */
-static int rowidSlotRelease(RowidSeq *pSeq, Pgno iRoot, RowidSlot *pSlot){
-  int rc;
-  rc = sqlite3OsWrite(pSeq->fd, pSlot, sizeof(*pSlot), ROWID_OFFSET(iRoot));
-  sqlite3OsUnlock(pSeq->fd, SHARED_LOCK);
-  return rc==SQLITE_OK;
+static void rowidSlotRelease(RowidSeq *pSeq, RowidSlot *pSlot){
+#if SQLITE_ATOMIC_INTRINSICS
+  __atomic_store_n(&pSlot->bLock, 0, __ATOMIC_RELEASE);
+#else
+  sqlite3OsShmLock(pSeq->fd, 0, 1, SQLITE_SHM_UNLOCK|SQLITE_SHM_EXCLUSIVE);
+#endif
 }
 
 /*
-** File fd is a newly opened "-ids" file. Obtain a SHARED lock on it. If there
-** are no other users, delete any content left behind by a process that did
-** not exit cleanly.
+** File pSeq->fd is a newly opened "-ids" file. Obtain a SHARED lock on it and
+** map the shared memory. If there are no other users then the VFS discards any
+** content left behind by a process that did not exit cleanly.
 */
-static int rowidSeqInit(sqlite3 *db, sqlite3_file *fd){
-  int rc = rowidLock(db, fd, SHARED_LOCK);
-  if( rc==SQLITE_OK && sqlite3OsLock(fd, RESERVED_LOCK)==SQLITE_OK ){
-    if( sqlite3OsLock(fd, EXCLUSIVE_LOCK)==SQLITE_OK ){
-      rc = sqlite3OsTruncate(fd, 0);
+static int rowidSeqInit(sqlite3 *db, RowidSeq *pSeq){
+  int rc = rowidLock(db, pSeq->fd, SHARED_LOCK);
+  assert( sizeof(RowidShm)<=ROWID_SHMSIZE );
+  if( rc==SQLITE_OK ){
+    if( pSeq->fd->pMethods->iVersion<2 ){
+      rc = SQLITE_CANTOPEN;
+    }else{
+      void volatile *pShm = 0;
+      rc = sqlite3OsShmMap(pSeq->fd, 0, ROWID_SHMSIZE, 1, &pShm);
+      pSeq->pShm = (RowidShm*)pShm;
+      if( rc==SQLITE_OK && pShm==0 ) rc = SQLITE_CANTOPEN;
     }
-    sqlite3OsUnlock(fd, SHARED_LOCK);
+    if( rc!=SQLITE_OK ){
+      sqlite3OsShmUnmap(pSeq->fd, 0);
+      sqlite3OsUnlock(pSeq->fd, NO_LOCK);
+    }
   }
   return rc;
 }
@@ -1207,7 +1353,7 @@ static RowidSeq *rowidSeqOpen(sqlite3 *db, int iDb){
       if( pSeq->zFile
        && sqlite3OsOpenMalloc(pVfs, pSeq->zFile, &pSeq->fd, flags, 0)
             ==SQLITE_OK
-       && rowidSeqInit(db, pSeq->fd)!=SQLITE_OK
+       && rowidSeqInit(db, pSeq)!=SQLITE_OK
       ){
         sqlite3OsCloseFree(pSeq->fd);
         pSeq->fd = 0;
@@ -1231,6 +1377,7 @@ void sqlite3RowidSeqClose(sqlite3 *db, Db *pDb){
     if( pSeq->fd ){
       int bLast = sqlite3OsLock(pSeq->fd, RESERVED_LOCK)==SQLITE_OK
                && sqlite3OsLock(pSeq->fd, EXCLUSIVE_LOCK)==SQLITE_OK;
+      sqlite3OsShmUnmap(pSeq->fd, bLast);
       if( bLast ){
         sqlite3OsDelete(sqlite3PagerVfs(sqlite3BtreePager(pDb->pBt)),
                         pSeq->zFile, 0);
@@ -1256,20 +1403,18 @@ void sqlite3RowidSeqEnd(sqlite3 *db, int bCommit){
     if( pSeq==0 || pSeq->nRange==0 ) continue;
     for(i=0; i<pSeq->nRange; i++){
       RowidRange *pRange = &pSeq->aRange[i];
-      RowidSlot slot;
-      if( (pRange->bOpen || !bCommit)
-       && rowidSlotAcquire(db, pSeq, pRange->iRoot, &slot)
-      ){
-        if( pRange->bOpen && slot.nOpen>0 ) slot.nOpen--;
-        if( slot.iNext==pRange->iEnd ){
-          slot.iNext = bCommit ? pRange->iUnused : pRange->iFirst;
+      if( pRange->bOpen || !bCommit ){
+        RowidSlot *pSlot = rowidSlotAcquire(db, pSeq, pRange->iRoot);
+        if( pRange->bOpen && pSlot->nOpen>0 ) pSlot->nOpen--;
+        if( pSlot->iNext==pRange->iEnd ){
+          pSlot->iNext = bCommit ? pRange->iUnused : pRange->iFirst;
         }
         if( bCommit ){
           u32 iChange;
           iChange = sqlite3PagerWalChange(sqlite3BtreePager(db->aDb[iDb].pBt));
-          if( (int)(iChange - slot.iChange)>0 ) slot.iChange = iChange;
+          if( (int)(iChange - pSlot->iChange)>0 ) pSlot->iChange = iChange;
         }
-        rowidSlotRelease(pSeq, pRange->iRoot, &slot);
+        rowidSlotRelease(pSeq, pSlot);
       }
     }
     pSeq->nRange = 0;
@@ -1283,7 +1428,7 @@ void sqlite3RowidSeqEnd(sqlite3 *db, int bCommit){
 static RowidRange *rowidReserve(sqlite3 *db, int iDb, Pgno iRoot, i64 iMin){
   RowidSeq *pSeq;
   RowidRange *pRange = 0;
-  RowidSlot slot;
+  RowidSlot *pSlot;
   u32 iChange;
   int i;
   int nBatch;
@@ -1306,29 +1451,29 @@ static RowidRange *rowidReserve(sqlite3 *db, int iDb, Pgno iRoot, i64 iMin){
     return 0;
   }
 
-  if( !rowidSlotAcquire(db, pSeq, iRoot, &slot) ) return 0;
   iChange = sqlite3PagerWalChange(sqlite3BtreePager(db->aDb[iDb].pBt));
-  if( slot.nOpen==0
-   && (slot.iRoot!=iRoot || (int)(slot.iChange - iChange)<=0)
+  pSlot = rowidSlotAcquire(db, pSeq, iRoot);
+  if( pSlot->nOpen==0
+   && (pSlot->iRoot!=iRoot || (int)(pSlot->iChange - iChange)<=0)
   ){
     /* All transactions that used this slot are part of the current snapshot */
-    slot.iRoot = iRoot;
-    slot.iNext = 0;
-    slot.iChange = iChange;
+    pSlot->iRoot = iRoot;
+    pSlot->iNext = 0;
+    pSlot->iChange = iChange;
   }
-  iFirst = MAX(iMin, slot.iNext);
+  iFirst = MAX(iMin, pSlot->iNext);
   if( iFirst>LARGEST_INT64-2*ROWID_MXBATCH ){
-    sqlite3OsUnlock(pSeq->fd, SHARED_LOCK);
+    rowidSlotRelease(pSeq, pSlot);
     return 0;
   }
-  slot.iNext = iFirst + nBatch;
+  pSlot->iNext = iFirst + nBatch;
   if( db->eConcurrent ){
-    if( pRange==0 || pRange->bOpen==0 ) slot.nOpen++;
-  }else if( (int)(iChange + 1 - slot.iChange)>0 ){
+    if( pRange==0 || pRange->bOpen==0 ) pSlot->nOpen++;
+  }else if( (int)(iChange + 1 - pSlot->iChange)>0 ){
     /* This connection holds the write lock, so its commit will be next */
-    slot.iChange = iChange + 1;
+    pSlot->iChange = iChange + 1;
   }
-  if( !rowidSlotRelease(pSeq, iRoot, &slot) ) return 0;
+  rowidSlotRelease(pSeq, pSlot);
 
   if( pRange==0 ){
     pRange = &pSeq->aRange[pSeq->nRange++];
@@ -1399,16 +1544,19 @@ int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
     if( pId && pId->iRoot==pC->pgnoRoot && pId->iFirst+pId->nRowid==iNew ){
       pId->nRowid++;
     }else{
-      if( replayGrow(db, (void**)&pRun->aId, &pRun->nIdAlloc, pRun->nId+1,
-                     sizeof(ReplayRowid))
-      ){
-        return SQLITE_NOMEM_BKPT;
+      if( pRun->nId>=pRun->nIdAlloc ){
+        int nNew = pRun->nIdAlloc ? pRun->nIdAlloc*2 : 2;
+        ReplayRowid *aNew;
+        aNew = (ReplayRowid*)replayAlloc(db, (i64)nNew*sizeof(ReplayRowid));
+        if( aNew==0 ) return SQLITE_NOMEM_BKPT;
+        if( pRun->nId ) memcpy(aNew, pRun->aId, pRun->nId*sizeof(ReplayRowid));
+        pRun->aId = aNew;
+        pRun->nIdAlloc = nNew;
       }
       pId = &pRun->aId[pRun->nId++];
       pId->iRoot = pC->pgnoRoot;
       pId->nRowid = 1;
       pId->iFirst = iNew;
-      p->nByte += sizeof(ReplayRowid);
     }
   }
   return SQLITE_OK;
