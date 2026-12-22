@@ -134,6 +134,7 @@ jobs:
         with: { name: release, path: release }
       - run: |
           test "$GITHUB_REF_NAME" = "v$(jq -r .version ext/js/package.json)"
-          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag \
+            --notes "How to install: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#use-it"
         env:
           GH_TOKEN: ${{ github.token }}
