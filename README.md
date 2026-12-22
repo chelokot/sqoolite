@@ -61,6 +61,8 @@ echo 'preload = ["sqoolite/bun"]' >> bunfig.toml
 ```
 
 The line has to come before any `[section]` of `bunfig.toml`.
+On Macs with Apple Silicon this has no effect other than a warning, because Bun
+crashes there when it calls the library. Bun continues to use its own SQLite.
 
 **Node.js**, `node:sqlite`, Linux x86-64 only, no change to the application:
 
@@ -157,7 +159,7 @@ lost if the machine loses power.
 and `replayfault.test` (I/O and memory failures) run with the usual testfixture.
 `test/replaystress.c` checks serializability across processes, with optional
 `kill -9`. `test/replayqueue.c` checks that transactions wait for those they would
-conflict with, and for no others. `test/runtime.mjs` runs before each release, in
+conflict with, and for no others. `test/runtime.mjs` runs with each release, in
 each supported combination of runtime and platform. With the library in place, the official Node.js
 tests of `node:sqlite` and Bun's tests of `bun:sqlite` give the same results as with
 the built-in SQLite. With the defaults above switched off, the upstream suite gives the same

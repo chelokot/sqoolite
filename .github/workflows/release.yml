@@ -110,9 +110,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
         use: [bun, deno]
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -122,6 +121,15 @@ jobs:
       - uses: denoland/setup-deno@v2
         if: matrix.use == 'deno'
       - run: sh test/runtime.sh ${{ matrix.use }} "$PWD/release"
+  test-apple-silicon:
+    needs: package
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: release, path: release }
+      - uses: denoland/setup-deno@v2
+      - run: sh test/runtime.sh deno "$PWD/release"
   publish:
     if: github.ref_type == 'tag'
     needs: [test, test-macos]
