@@ -50,7 +50,7 @@ jobs:
             lib
   macos:
     needs: amalgamation
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
