@@ -49,37 +49,54 @@ between 9% less and 1% more time than `BEGIN IMMEDIATE` in SQLite.
 
 ## Use it
 
-Build the amalgamation with `./configure && make sqlite3.c`, or take the
-`sqoolite-amalgamation` artifact of the latest CI run. `node:sqlite` and
-`bun:sqlite` need no rebuild of the runtime and no change to the application, only
-the shared library:
+Nothing has to be compiled. Everything below is part of each
+[release](https://github.com/chelokot/sqoolite/releases), for Linux (glibc 2.28 or
+later, and musl) on x86-64 and arm64, and for macOS.
+
+**Bun**, `bun:sqlite`, no change to the application:
 
 ```sh
-gcc -O2 -fPIC -shared -Wl,-Bsymbolic -I. -DSQLITE_ENABLE_COLUMN_METADATA \
-  -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_RTREE \
-  -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK \
-  ext/shared/libsqoolite.c -o libsqoolite.so -lm -ldl -lpthread
+bun add https://github.com/chelokot/sqoolite/releases/download/v2.0.0/sqoolite.tgz
+echo 'preload = ["sqoolite/bun"]' >> bunfig.toml
 ```
 
-* **Bun, `bun:sqlite`**: add `preload = ["/path/to/ext/bun/preload.ts"]` to
-  `bunfig.toml`, or set `BUN_OPTIONS="--preload=/path/to/ext/bun/preload.ts"`.
-  `SQOOLITE_PATH` is the path of the library.
-* **Node.js, `node:sqlite`**: `LD_PRELOAD=/path/to/libsqoolite.so node app.js`, on
-  Linux x86-64. The SQLite inside the executable is redirected to the library when
-  the process starts. With `SQLITE_PRELOAD_VERBOSE=1` it reports whether that
-  worked.
-* **Node.js, better-sqlite3**: compile it with `--sqlite3=<amalgamation dir>` as
-  described in its [guide](https://github.com/WiseLibs/better-sqlite3/blob/master/docs/compilation.md).
-* **Rust, rusqlite**: build a static `libsqlite3.a` and set `SQLITE3_STATIC=1`,
-  `SQLITE3_LIB_DIR` and `SQLITE3_INCLUDE_DIR`. Do not enable `bundled`.
-* **Deno, @db/sqlite**: set `DENO_SQLITE_PATH` to the shared library.
-* **Python and anything linked to the system library**: load the shared library
-  with `LD_PRELOAD`.
+The line has to come before any `[section]` of `bunfig.toml`.
 
-Drivers change some compile-time options in the SQLite they ship, and a custom
-build loses them. Most important, better-sqlite3 and @db/sqlite turn foreign keys
-on: without `SQLITE_DEFAULT_FOREIGN_KEYS=1` they are silently not enforced. Compare
-`PRAGMA compile_options` before and after the switch.
+**Node.js**, `node:sqlite`, Linux x86-64 only, no change to the application:
+
+```sh
+npm install https://github.com/chelokot/sqoolite/releases/download/v2.0.0/sqoolite.tgz
+LD_PRELOAD=$(npx sqoolite) node app.js
+```
+
+The SQLite inside the executable is redirected to the library when the process
+starts.
+
+**Deno**, `@db/sqlite`, for example in a `Dockerfile`:
+
+```dockerfile
+ADD --chmod=644 https://github.com/chelokot/sqoolite/releases/download/v2.0.0/libsqoolite-deno-linux-amd64.so /usr/local/lib/libsqoolite.so
+ENV DENO_SQLITE_PATH=/usr/local/lib/libsqoolite.so
+```
+
+**Python and anything else linked to the system's SQLite**, on Linux: load
+`libsqoolite-linux-amd64.so` with `LD_PRELOAD`.
+
+**Drivers that contain SQLite** have to be compiled, using
+`sqoolite-amalgamation.zip`:
+
+* better-sqlite3: `--sqlite3=<directory>`, as described in its
+  [guide](https://github.com/WiseLibs/better-sqlite3/blob/master/docs/compilation.md);
+* Rust, rusqlite: build a static `libsqlite3.a` and set `SQLITE3_STATIC=1`,
+  `SQLITE3_LIB_DIR` and `SQLITE3_INCLUDE_DIR`. Do not enable `bundled`.
+
+These drivers change some compile-time options, and a custom build loses them. Most
+important, better-sqlite3 turns foreign keys on: without
+`SQLITE_DEFAULT_FOREIGN_KEYS=1` they are silently not enforced. Compare
+`PRAGMA compile_options` before and after.
+
+Whatever you use, `PRAGMA replay` returns 1 if it is sqoolite that answers, and
+nothing otherwise.
 
 A database that already exists keeps its journal mode. Run
 `PRAGMA journal_mode=WAL` on it once, otherwise writers still take the lock.
@@ -140,11 +157,15 @@ lost if the machine loses power.
 and `replayfault.test` (I/O and memory failures) run with the usual testfixture.
 `test/replaystress.c` checks serializability across processes, with optional
 `kill -9`. `test/replayqueue.c` checks that transactions wait for those they would
-conflict with, and for no others. With the library in place, the official Node.js
+conflict with, and for no others. `test/runtime.mjs` runs before each release, in
+each supported combination of runtime and platform. With the library in place, the official Node.js
 tests of `node:sqlite` and Bun's tests of `bun:sqlite` give the same results as with
 the built-in SQLite. With the defaults above switched off, the upstream suite gives the same
 results as upstream. With them on, tests that expect `database is locked`, a
 rollback journal or an exact file size fail by design.
+
+To release, set the version in `ext/js/package.json` and in the links above, and push
+a tag of the same name.
 
 To update, merge `begin-concurrent` from https://github.com/sqlite/sqlite. The
 original README follows.

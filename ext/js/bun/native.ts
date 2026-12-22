@@ -33,7 +33,7 @@ const DBCONFIG_DEFENSIVE = 1010;
 const OPEN_READWRITE_CREATE = 6;
 const DESERIALIZE_FREEONCLOSE_RESIZEABLE = 3;
 
-const library = dlopen(process.env.SQOOLITE_PATH ?? `${import.meta.dir}/libsqoolite.so`, {
+const library = dlopen(process.env.SQOOLITE_PATH ?? require("../library.js"), {
   sqlite3_open_v2: { args: ["ptr", "ptr", "i32", "ptr"], returns: "i32" },
   sqlite3_close: { args: ["ptr"], returns: "i32" },
   sqlite3_close_v2: { args: ["ptr"], returns: "i32" },

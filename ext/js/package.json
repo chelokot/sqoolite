@@ -1,0 +1,13 @@
+{
+  "name": "sqoolite",
+  "version": "2.0.0",
+  "description": "SQLite without \"database is locked\", for bun:sqlite and node:sqlite",
+  "repository": "github:chelokot/sqoolite",
+  "license": "SEE LICENSE IN README.md",
+  "bin": "library.js",
+  "exports": {
+    ".": "./library.js",
+    "./bun": "./bun/preload.ts"
+  },
+  "files": ["bun", "lib", "library.js"]
+}

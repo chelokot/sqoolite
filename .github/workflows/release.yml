@@ -1,0 +1,139 @@
+name: release
+on:
+  push:
+    tags: ["v[0-9]*"]
+  pull_request:
+    paths: ["ext/js/**", "ext/shared/**", "test/runtime.mjs", ".github/workflows/release.yml"]
+  workflow_dispatch:
+jobs:
+  amalgamation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./configure --enable-update-limit --disable-tcl
+      - run: make sqlite3.c && cp src/sqlite3ext.h .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: amalgamation
+          path: |
+            sqlite3.c
+            sqlite3.h
+            sqlite3ext.h
+  linux:
+    needs: amalgamation
+    strategy:
+      matrix:
+        libc:
+          - { image: manylinux_2_28, suffix: "" }
+          - { image: musllinux_1_2, suffix: "-musl" }
+        arch:
+          - { runner: ubuntu-24.04, machine: x86_64, node: x64, docker: amd64 }
+          - { runner: ubuntu-24.04-arm, machine: aarch64, node: arm64, docker: arm64 }
+    runs-on: ${{ matrix.arch.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: amalgamation, path: amalgamation }
+      - run: |
+          mkdir out
+          docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/${{ matrix.libc.image }}_${{ matrix.arch.machine }} sh -ec '
+            sh ext/shared/build.sh amalgamation out/libsqoolite-linux-${{ matrix.arch.docker }}${{ matrix.libc.suffix }}.so
+            [ -n "${{ matrix.libc.suffix }}" ] ||
+            sh ext/shared/build.sh amalgamation out/libsqoolite-deno-linux-${{ matrix.arch.docker }}.so deno'
+          mkdir lib
+          cp out/libsqoolite-linux-*.so lib/linux-${{ matrix.arch.node }}${{ matrix.libc.suffix }}.so
+      - uses: actions/upload-artifact@v7
+        with:
+          name: library-linux-${{ matrix.arch.docker }}${{ matrix.libc.suffix }}
+          path: |
+            out
+            lib
+  macos:
+    needs: amalgamation
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: amalgamation, path: amalgamation }
+      - run: |
+          mkdir out lib
+          sh ext/shared/build.sh amalgamation out/libsqoolite-macos.dylib
+          sh ext/shared/build.sh amalgamation out/libsqoolite-deno-macos.dylib deno
+          cp out/libsqoolite-macos.dylib lib/darwin.dylib
+      - uses: actions/upload-artifact@v7
+        with:
+          name: library-macos
+          path: |
+            out
+            lib
+  package:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: library-*, merge-multiple: true }
+      - uses: actions/download-artifact@v8
+        with: { name: amalgamation, path: sqoolite-amalgamation }
+      - run: |
+          mv lib ext/js/
+          chmod 755 ext/js/lib/* out/*
+          npm pack ./ext/js && mv sqoolite-*.tgz out/sqoolite.tgz
+          zip -qr out/sqoolite-amalgamation.zip sqoolite-amalgamation
+          cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with: { name: release, path: out }
+  test:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runtime:
+          - { image: "oven/bun:1", use: bun }
+          - { image: "oven/bun:1-alpine", use: bun }
+          - { image: "node:24", use: node }
+          - { image: "node:24-alpine", use: node }
+          - { image: "denoland/deno:debian", use: deno }
+          - { image: "denoland/deno:alpine", use: deno }
+        exclude:
+          - { runner: ubuntu-24.04-arm, runtime: { image: "node:24", use: node } }
+          - { runner: ubuntu-24.04-arm, runtime: { image: "node:24-alpine", use: node } }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: release, path: release }
+      - run: docker run --rm -v "$PWD:/src:ro" --entrypoint sh ${{ matrix.runtime.image }} /src/test/runtime.sh ${{ matrix.runtime.use }} /src/release
+  test-macos:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+        use: [bun, deno]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: release, path: release }
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.use == 'bun'
+      - uses: denoland/setup-deno@v2
+        if: matrix.use == 'deno'
+      - run: sh test/runtime.sh ${{ matrix.use }} "$PWD/release"
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [test, test-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: release, path: release }
+      - run: |
+          test "$GITHUB_REF_NAME" = "v$(jq -r .version ext/js/package.json)"
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
