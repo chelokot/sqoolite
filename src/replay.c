@@ -1763,6 +1763,9 @@ int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
 /* Longest time to wait (in ms) while there might be others waiting for us */
 #define QUEUE_MXNESTED  50
 
+/* Likewise, if it is not known whether waiting serves any purpose */
+#define QUEUE_MXUNKNOWN 250
+
 /* Do not run a transaction again to obtain a newer snapshot if it has used
 ** more than this many virtual machine instructions. */
 #define QUEUE_MXREFRESH 100000
@@ -1924,6 +1927,7 @@ static int queueAcquire(sqlite3 *db, RowidSeq *pSeq, u16 iQueue, int msWait,
   while( 1 ){
     i64 iNow;
     u64 x = __atomic_load_n(pEntry, __ATOMIC_RELAXED);
+    if( bTake && (x & ~(u64)QUEUE_WAITING)!=iPrev ) bTake = 0;
     if( bTake || (QUEUE_HOLDER(x)==0 && (nTry>1 || !(x & QUEUE_WAITING))) ){
       u64 iValue = QUEUE_VALUE(iQueue<QUEUE_FIRST ? x+1 : x);
       if( __atomic_compare_exchange_n(pEntry, &x, iSelf | iValue, 0,
@@ -2152,12 +2156,14 @@ static int replayQueue(
   pRead->bWritten = (v->mReplayRead & v->mReplayWrite)!=0;
   if( sClass.score==0 || sClass.score>=CLASS_QUEUE ){
     int msWait = db->busyTimeout;
+    int msStall = msWait;
     int i;
+    if( sClass.score==0 ) msWait = MIN(msWait, QUEUE_MXUNKNOWN);
     for(i=0; i<p->nRead; i++){
       if( p->aRead[i].bHeld ) msWait = MIN(msWait, QUEUE_MXNESTED);
     }
     pRead->iQueue = queueIndex(v);
-    eGot = queueAcquire(db, pSeq, pRead->iQueue, msWait, db->busyTimeout);
+    eGot = queueAcquire(db, pSeq, pRead->iQueue, msWait, msStall);
     pRead->bHeld = eGot>0;
     pRead->bWaited = eGot>1;
     if( eGot ) *ppRead = pRead;
