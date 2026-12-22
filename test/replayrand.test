@@ -1,0 +1,135 @@
+# 2026-12-22
+#
+# The author disclaims copyright to this source code.  In place of
+# a legal notice, here is a blessing:
+#
+#    May you do good and not evil.
+#    May you find forgiveness for yourself and forgive others.
+#    May you share freely, never taking more than you give.
+#
+#***********************************************************************
+#
+# Randomized transactions with nested savepoints, overflow pages and a tiny
+# cache. A second connection commits while each transaction is open. The
+# result must be the same as if the two had run one after the other.
+#
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+source $testdir/lock_common.tcl
+source $testdir/wal_common.tcl
+set ::testprefix replayrand
+
+ifcapable !concurrent {
+  finish_test
+  return
+}
+
+proc rnd {n} { expr {int(rand()*$n)} }
+
+proc rnd_write {tbl} {
+  set id [rnd 60]
+  set len [lindex {10 200 900 3000 9000} [rnd 5]]
+  set val "substr(replace(hex(zeroblob($len)), '00', '[rnd 100000]'), 1, $len)"
+  switch [rnd 5] {
+    0 - 1 { return "REPLACE INTO $tbl VALUES($id, $val)" }
+    2     { return "UPDATE $tbl SET v=$val WHERE k BETWEEN $id AND $id+[rnd 9]" }
+    3     { return "DELETE FROM $tbl WHERE k BETWEEN $id AND $id+[rnd 25]" }
+    4     { return "INSERT INTO $tbl SELECT k+100+[rnd 60], v FROM $tbl
+                    WHERE k<60 AND k%7==[rnd 7] ON CONFLICT DO NOTHING" }
+  }
+}
+
+proc rnd_transaction {tbl} {
+  set nSvpt 0
+  set lSql [list]
+  for {set i [expr 3+[rnd 25]]} {$i>0} {incr i -1} {
+    switch [rnd 6] {
+      0 { lappend lSql "SAVEPOINT s$nSvpt" ; incr nSvpt }
+      1 {
+        if {$nSvpt} {
+          set s [rnd $nSvpt]
+          lappend lSql "ROLLBACK TO s$s"
+          set nSvpt [expr $s+1]
+        }
+      }
+      2 {
+        if {$nSvpt} {
+          set nSvpt [rnd $nSvpt]
+          lappend lSql "RELEASE s$nSvpt"
+        }
+      }
+      default { lappend lSql [rnd_write $tbl] }
+    }
+  }
+  return $lSql
+}
+
+foreach {tn begin replay setup other} {
+  1 "BEGIN CONCURRENT" 0 { PRAGMA page_size = 1024 }  t2
+  2 "BEGIN"            1 { PRAGMA page_size = 1024 }  t2
+  3 "BEGIN"            1 { PRAGMA page_size = 1024 }  t1
+  4 "BEGIN"            1 { PRAGMA page_size = 65536 } t2
+  5 "BEGIN CONCURRENT" 0 { PRAGMA page_size = 65536 } t2
+} {
+  for {set seed 1} {$seed<=12} {incr seed} {
+    catch { db2 close }
+    catch { ref close }
+    reset_db
+    forcedelete test.db2
+    sqlite3 ref test.db2
+    foreach d {db ref} {
+      $d eval $setup
+      $d eval {
+        PRAGMA journal_mode = wal;
+        PRAGMA cache_size = 5;
+        CREATE TABLE t1(k INTEGER PRIMARY KEY, v);
+        CREATE INDEX i1 ON t1(v);
+        CREATE TABLE t2(k INTEGER PRIMARY KEY, v);
+        CREATE INDEX i2 ON t2(v);
+      }
+    }
+    sqlite3 db2 test.db
+    db eval "PRAGMA replay = $replay"
+    expr srand($tn*1000+$seed)
+
+    do_test $tn.$seed {
+      for {set i 0} {$i<15} {incr i} {
+        set lOne [rnd_transaction t1]
+        set lTwo [list]
+        for {set j [rnd 4]} {$j>0} {incr j -1} { lappend lTwo [rnd_write $other] }
+
+        db eval $begin
+        db eval { SELECT count(*) FROM sqlite_schema }
+        foreach sql $lOne { db eval $sql }
+        foreach sql $lTwo { db2 eval $sql ; ref eval $sql }
+        if {[catch { db eval COMMIT } msg]} {
+          if {![string match "transaction conflict*" $msg]} { error $msg }
+          db eval ROLLBACK
+          db eval BEGIN
+          foreach sql $lOne { db eval $sql }
+          db eval COMMIT
+        }
+
+        ref eval BEGIN
+        foreach sql $lOne { ref eval $sql }
+        ref eval COMMIT
+
+        foreach d {db db2} {
+          foreach q {
+            { PRAGMA integrity_check }
+            { SELECT * FROM t1 ORDER BY k }
+            { SELECT * FROM t2 ORDER BY k }
+          } {
+            if {[$d eval $q]!=[ref eval $q]} { error "$d differs in tx $i: $q" }
+          }
+        }
+      }
+      set {} {}
+    } {}
+  }
+}
+
+catch { db2 close }
+catch { ref close }
+finish_test

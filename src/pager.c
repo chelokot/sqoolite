@@ -6672,6 +6672,12 @@ int sqlite3PagerUpgradeSnapshot(Pager *pPager, DbPage *pPage1){
   int rc;
 
   assert( pPager->pWal && pPager->pAllRead );
+
+  /* Pages appended to the database and then removed by a savepoint rollback
+  ** may still be dirty. Discard them, as pages with the same numbers may have
+  ** been committed by other connections since. */
+  sqlite3PcacheTruncate(pPager->pPCache, pPager->dbSize);
+
   rc = sqlite3WalUpgradeSnapshot(pPager->pWal);
   if( rc==SQLITE_OK ){
     rc = readDbPage(pPage1);

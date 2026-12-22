@@ -583,6 +583,11 @@ static int btreePtrmapStore(
   Pgno parent
 ){
   BtreePtrmap *pMap = pBt->pMap;
+  if( pgno/2>pBt->nPage ){
+    /* A commit moves each page past the end of the database at most once, so
+    ** only a corrupt database contains a page number as large as this. */
+    return SQLITE_CORRUPT_BKPT;
+  }
   if( pgno>=pMap->iFirst ){
     int iEntry = pgno - pMap->iFirst;
 
@@ -602,8 +607,9 @@ static int btreePtrmapStore(
       }
     }
 
-    /* Add an entry to the rollback log if required */
-    if( pMap->nSvpt>0 && pMap->aPtr[iEntry].parent ){
+    /* Add an entry to the rollback log if required. The previous entry must be
+    ** logged even if its parent is zero, as that is how free pages look. */
+    if( pMap->nSvpt>0 ){
       if( pMap->nRollback>=pMap->nRollbackAlloc ){
         int nNew = pMap->nRollback ? pMap->nRollback*2 : 16;
         RollbackEntry *aNew = (RollbackEntry*)sqlite3_realloc(
@@ -684,7 +690,10 @@ static void btreePtrmapEnd(BtShared *pBt, int op, int iSvpt){
         }
       }
       pMap->nSvpt = iSvpt + (op==SAVEPOINT_ROLLBACK);
-      pMap->nRollback = pMap->aSvpt[iSvpt];
+      if( op==SAVEPOINT_ROLLBACK || iSvpt==0 ){
+        /* The log of a released nested savepoint still belongs to its parent */
+        pMap->nRollback = pMap->aSvpt[iSvpt];
+      }
     }
   }
 }
