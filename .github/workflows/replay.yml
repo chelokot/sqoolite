@@ -1,0 +1,32 @@
+name: replay
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y tcl-dev
+      - run: ./configure --enable-all --enable-debug
+      - run: make -j4 sqlite3.c sqlite3.h
+      - name: Replay tests
+        run: |
+          make testfixture OPTS="-DSQLITE_DEFAULT_REPLAY=0 -DSQLITE_DEFAULT_WAL=0 -DSQLITE_DEFAULT_BUSY_TIMEOUT=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=2"
+          ./testfixture test/replay.test
+          ./testfixture test/replayrand.test
+          ./testfixture test/replayfault.test
+          ./testfixture test/concurrent.test
+      - name: Serializability under contention and kill -9
+        run: |
+          gcc -O1 -g -fsanitize=address,undefined -DSQLITE_DEBUG -I. test/replaystress.c sqlite3.c -o replaystress -lm
+          ./replaystress stress.db 4 300 $GITHUB_RUN_NUMBER
+          ./replaystress stress.db 4 300 $GITHUB_RUN_NUMBER 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sqoolite-amalgamation
+          path: |
+            sqlite3.c
+            sqlite3.h
