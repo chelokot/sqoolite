@@ -4226,6 +4226,15 @@ static int unixFileControl(sqlite3_file *id, int op, void *pArg){
       *(int*)pArg = fileHasMoved(pFile);
       return SQLITE_OK;
     }
+#ifndef SQLITE_OMIT_CONCURRENT
+    case SQLITE_FCNTL_OPEN_COUNT: {
+      if( pFile->pInode==0 ) return SQLITE_NOTFOUND;
+      unixEnterMutex();
+      *(int*)pArg = pFile->pInode->nRef;
+      unixLeaveMutex();
+      return SQLITE_OK;
+    }
+#endif
 #ifdef SQLITE_ENABLE_SETLK_TIMEOUT
     case SQLITE_FCNTL_LOCK_TIMEOUT: {
       int iOld = pFile->iBusyTimeout;

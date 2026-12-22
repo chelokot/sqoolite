@@ -43,9 +43,8 @@
 ** to be used in this way is not run until all other transactions that have run
 ** the same statement with the same parameters are finished ("queries that
 ** queue"). Those that use other parameters, and so most likely other rows, are
-** not affected. Transactions that encounter a conflict regardless obtain the
-** write lock before running their first statement for a while, as if they had
-** been started using BEGIN IMMEDIATE.
+** not affected. Transactions that encounter a conflict regardless are run one
+** at a time for a while.
 **
 ** The final part of this file allocates rowids. Two concurrent transactions
 ** that insert into the same table would normally both be assigned the rowid
@@ -96,14 +95,19 @@ typedef struct RowidSlot RowidSlot;
 #endif
 
 /* If QUEUE_NSHORT successive transactions of a connection each took less than
-** QUEUE_SHORT microseconds before COMMIT, and one of the last QUEUE_NCONTEND
+** QUEUE_USSHORT microseconds before COMMIT, and one of the last QUEUE_NCONTEND
 ** encountered contention, then the next waits for its turn. It costs less than
 ** working at the same time as others only to have to wait for the write lock.
-** But no longer than QUEUE_MXTURN ms, in case the other is not so short. */
-#define QUEUE_SHORT    200
+** But only so long as the others make progress. The turn of one that takes more
+** than QUEUE_MXTURN ms is over, as it is not so short after all. */
+#define QUEUE_USSHORT  200
 #define QUEUE_NSHORT     4
 #define QUEUE_NCONTEND  64
 #define QUEUE_MXTURN     2
+
+/* Never hold the write lock while the application is working if one of the
+** recent transactions took longer than this many microseconds. */
+#define QUEUE_USLOCK 50000
 
 /*
 ** The next rowid to use for table iRoot. See "Rowid allocation" below.
@@ -275,14 +279,15 @@ struct ReplayLog {
   u64 aHash[4];                   /* Digest state */
   i64 nVmStep;                    /* Virtual machine instructions executed */
   u32 iFirstSql;                  /* Vdbe.iReplaySql of first statement run */
-  u8 bWriterHeld;                 /* True if aQueue[QUEUE_WRITER] is held */
+  u8 bShortHeld;                  /* True if aQueue[QUEUE_SHORT] is held */
+  u8 bSerialHeld;                 /* True if aQueue[QUEUE_SERIAL] is held */
   int nRead;                      /* Used size of aRead[] */
   ReplayRead aRead[REPLAY_MXREAD];/* First few statements that return rows */
   i64 iStart;                     /* When first statement was run, in us */
   int nShort;                     /* Successive transactions that were short */
   int nContend;                   /* Not 0 if there was contention recently */
+  i64 usLong;                     /* Duration of longest recent transaction */
   u32 iThread;                    /* Thread that opened the transaction */
-  ReplayLog *pNextOpen;           /* Next in replayOpen.pList */
 };
 
 /*
@@ -1709,10 +1714,16 @@ int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
 **            something other than what the previous one did, and decreases if
 **            waiting turns out to have been pointless.
 **
-**   writer   The number of transactions beginning with this statement that
-**            are to obtain the write lock first.
+**   serial   If not zero, then transactions beginning with this statement are
+**            run one at a time. This is approximately the number of them still
+**            to come divided by CLASS_NSERIAL.
 **
-**   fail     Determines the value that "writer" is set to by a conflict.
+**   lock     True if that was not enough to prevent a conflict, as there are
+**            others that write to the same rows. In this case obtain the write
+**            lock as well, as if by BEGIN IMMEDIATE.
+**
+**   fail     Determines the value that "serial" is set to by a conflict. This
+**            grows if there is another soon after it has reached zero.
 **
 **   tag      Bits of the hash, to detect most collisions.
 **
@@ -1722,7 +1733,8 @@ int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
 **   process  RowidSeq.iProcess of the holder, or 0
 **   thread   ReplayLog.iThread of the holder
 **   waiting  True if the next holder should be one of those already waiting
-**   value    Hash of the first row returned the last time it was held
+**   value    Hash of the first row returned the last time it was held. Or, for
+**            those entries that do not belong to a statement, a counter
 **
 ** All of this only serves to avoid conflicts. Correctness never depends on it.
 ** So it does not matter if an entry is taken from a holder that died or that
@@ -1733,17 +1745,20 @@ int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
 #define CLASS_NEW      160
 #define CLASS_STEP       8
 #define CLASS_MXSCORE  255
-#define CLASS_MXFAIL     8
+#define CLASS_MXFAIL    10
+#define CLASS_NSERIAL   32
 
-#define QUEUE_WRITER     0        /* Entry for transactions that want to write */
+#define QUEUE_SHORT      0        /* Entry for short transactions */
+#define QUEUE_SERIAL     1        /* Entry for those to be run one at a time */
+#define QUEUE_FIRST      2        /* First entry for use by statements */
 #define QUEUE_HOLDER(x)  ((x) & ~(u64)0xffff)
 #define QUEUE_WAITING    0x8000
 #define QUEUE_VALUE(x)   ((x) & 0x7fff)
 
-/* Transactions that arrive while others are waiting may still go first, until
-** one of the others has been waiting for this long (in ms). For short
-** transactions this avoids most of the cost of switching between processes. */
-#define QUEUE_MXBARGE    2
+/* If others are waiting, a process may still run one transaction after another
+** for this many microseconds. For short transactions this avoids most of the
+** cost of switching between processes. */
+#define QUEUE_USTURN  1000
 
 /* Longest time to wait (in ms) while there might be others waiting for us */
 #define QUEUE_MXNESTED  50
@@ -1752,34 +1767,39 @@ int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
 ** more than this many virtual machine instructions. */
 #define QUEUE_MXREFRESH 100000
 
+/*
+** Return the time in microseconds since some point in the past.
+*/
+static i64 queueTime(void){
+#if REPLAY_QUEUE
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (i64)t.tv_sec*1000000 + t.tv_nsec/1000;
+#else
+  return 0;
+#endif
+}
+
 typedef struct StmtClass StmtClass;
 struct StmtClass {
   u32 score;
-  u32 writer;
+  u32 serial;
+  u32 lock;
   u32 fail;
 };
 
 #if REPLAY_QUEUE
-/*
-** Transactions that are open in this process. This is used to discover if the
-** application is one that interleaves transactions on a single thread. In that
-** case it is not safe to wait for a transaction that belongs to the same
-** thread, as it cannot continue until the wait is over.
-*/
-static struct {
-  int bInterleaved;               /* Sticky. True if this has happened */
-  ReplayLog *pList;               /* List linked by ReplayLog.pNextOpen */
-} replayOpen = {0, 0};
-
 static void classGet(RowidSeq *pSeq, u32 iSql, StmtClass *p){
   u32 x = __atomic_load_n(&pSeq->pShm->aClass[iSql%1024], __ATOMIC_RELAXED);
   if( (x>>24)!=(iSql>>24) ) x = 0;
   p->score = x & 0xff;
-  p->writer = (x>>8) & 0xfff;
+  p->serial = (x>>8) & 0x7ff;
+  p->lock = (x>>19) & 1;
   p->fail = (x>>20) & 0xf;
 }
 static void classPut(RowidSeq *pSeq, u32 iSql, const StmtClass *p){
-  u32 x = p->score | (p->writer<<8) | (p->fail<<20) | (iSql & 0xff000000);
+  u32 x = p->score | (p->serial<<8) | (p->lock<<19) | (p->fail<<20)
+        | (iSql & 0xff000000);
   __atomic_store_n(&pSeq->pShm->aClass[iSql%1024], x, __ATOMIC_RELAXED);
 }
 
@@ -1871,7 +1891,7 @@ static u16 queueIndex(Vdbe *v){
     h = queueHash(h, pVar->flags & MEM_Null);
   }
   i = (int)(h % ArraySize(((RowidShm*)0)->aQueue));
-  if( i==QUEUE_WRITER ) return i+1;
+  if( i<QUEUE_FIRST ) return i+QUEUE_FIRST;
   return (i & 511)==511 ? i-1 : i;
 }
 
@@ -1888,22 +1908,25 @@ static int queueIsAbandoned(RowidSeq *pSeq, u64 x){
 
 /*
 ** Wait for up to msWait milliseconds for entry iQueue. Return 0 if it could not
-** be obtained. Otherwise 1, or 2 if there was a wait. If msWait passes without
-** any progress then take the entry from the current holder if bSteal is true.
+** be obtained. Otherwise 1, or 2 if there was a wait. If there is no sign of
+** progress for msStall milliseconds then take the entry from the current holder.
 */
 static int queueAcquire(sqlite3 *db, RowidSeq *pSeq, u16 iQueue, int msWait,
-                        int bSteal){
+                        int msStall){
   u64 *pEntry = &pSeq->pShm->aQueue[iQueue];
   u64 iSelf = ((u64)pSeq->iProcess)<<32 | (u64)db->pReplay->iThread<<16;
-  u64 iFirst = 0;
-  i64 iStart = 0;
-  i64 iNow = 0;
+  u64 iPrev = 0;
+  i64 iStart = 0;                 /* Time of first attempt */
+  i64 iTurn = 0;                  /* Time at which holder last changed */
+  i64 iProgress = 0;              /* Time at which *pEntry last changed */
   int nTry = 0;
   int bTake = 0;
   while( 1 ){
+    i64 iNow;
     u64 x = __atomic_load_n(pEntry, __ATOMIC_RELAXED);
     if( bTake || (QUEUE_HOLDER(x)==0 && (nTry>1 || !(x & QUEUE_WAITING))) ){
-      if( __atomic_compare_exchange_n(pEntry, &x, iSelf | QUEUE_VALUE(x), 0,
+      u64 iValue = QUEUE_VALUE(iQueue<QUEUE_FIRST ? x+1 : x);
+      if( __atomic_compare_exchange_n(pEntry, &x, iSelf | iValue, 0,
                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)
       ){
         return nTry>0 ? 2 : 1;
@@ -1912,18 +1935,21 @@ static int queueAcquire(sqlite3 *db, RowidSeq *pSeq, u16 iQueue, int msWait,
       continue;
     }
     if( QUEUE_HOLDER(x)==iSelf || msWait<=0 ) return 0;
-    sqlite3OsCurrentTimeInt64(db->pVfs, &iNow);
-    if( nTry==0 ){
-      iFirst = QUEUE_HOLDER(x);
-      iStart = iNow;
-    }else if( iNow<iStart || iNow-iStart>=msWait ){
-      if( bSteal==0 || QUEUE_HOLDER(x)!=iFirst ) return 0;
+    iNow = queueTime();
+    x &= ~(u64)QUEUE_WAITING;
+    if( nTry==0 ) iStart = iNow;
+    if( nTry==0 || x!=iPrev ) iProgress = iNow;
+    if( nTry==0 || QUEUE_HOLDER(x)!=QUEUE_HOLDER(iPrev) ) iTurn = iNow;
+    iPrev = x;
+    if( iNow-iProgress>=msStall*(i64)1000 ){
       bTake = 1;
       continue;
+    }else if( iNow-iStart>=msWait*(i64)1000 ){
+      return 0;
     }else if( (nTry & 15)==0 && queueIsAbandoned(pSeq, x) ){
       bTake = 1;
       continue;
-    }else if( iNow-iStart>=QUEUE_MXBARGE && (x & QUEUE_WAITING)==0 ){
+    }else if( iNow-iTurn>=QUEUE_USTURN ){
       __atomic_compare_exchange_n(pEntry, &x, x | QUEUE_WAITING, 0,
                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     }
@@ -1946,16 +1972,20 @@ static void queueRelease(ReplayLog *p, RowidSeq *pSeq, u16 iQueue){
 }
 
 /*
-** Transactions that begin with statement v have recently encountered a
-** conflict. Obtain the write lock before running it. If this is not possible
-** then carry on without.
+** Obtain the write lock before running statement v, which is the first of the
+** transaction. If this is not possible then carry on without.
+**
+** This is not done if this process has another connection to the same database.
+** The application might want to use it before finishing the transaction.
 */
-static int queueForWriteLock(sqlite3 *db, Vdbe *v, RowidSeq *pSeq){
-  ReplayLog *p = db->pReplay;
+static int queueForWriteLock(sqlite3 *db, Vdbe *v){
   int msBusy = db->busyTimeout;
+  int nOpen = 0;
   int rc;
-  p->bWriterHeld = queueAcquire(db, pSeq, QUEUE_WRITER, msBusy, 1)!=0;
-  db->busyTimeout = MIN(msBusy, 1000);
+  rc = sqlite3OsFileControl(sqlite3PagerFile(sqlite3BtreePager(db->aDb[0].pBt)),
+                            SQLITE_FCNTL_OPEN_COUNT, &nOpen);
+  if( rc!=SQLITE_OK || nOpen!=1 ) return SQLITE_OK;
+  db->busyTimeout = MIN(msBusy, QUEUE_USLOCK/1000);
   rc = replayEscalate(db, v, 0);
   db->busyTimeout = msBusy;
   return (rc & 0xff)==SQLITE_BUSY ? SQLITE_OK : rc;
@@ -1963,28 +1993,12 @@ static int queueForWriteLock(sqlite3 *db, Vdbe *v, RowidSeq *pSeq){
 #endif /* REPLAY_QUEUE */
 
 /*
-** Return the time in microseconds since some point in the past.
-*/
-static i64 queueTime(void){
-#if REPLAY_QUEUE
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (i64)t.tv_sec*1000000 + t.tv_nsec/1000;
-#else
-  return 0;
-#endif
-}
-
-/*
 ** The application has finished with the transaction, and it is about to be
 ** committed.
 */
 static void replayQueueCommit(ReplayLog *p){
-  if( queueTime()-p->iStart<QUEUE_SHORT ){
-    p->nShort++;
-  }else{
-    p->nShort = 0;
-  }
+  i64 us = queueTime() - p->iStart;
+  p->nShort = us<QUEUE_USSHORT ? p->nShort+1 : 0;
   if( p->nContend>0 ) p->nContend--;
 }
 
@@ -1995,20 +2009,10 @@ static void replayQueueBegin(ReplayLog *p){
   p->nRead = 0;
   p->nVmStep = 0;
   p->iFirstSql = 0;
-  p->bWriterHeld = 0;
+  p->bShortHeld = 0;
+  p->bSerialHeld = 0;
 #if REPLAY_QUEUE
   p->iThread = (u32)queueHash(0, (u64)(uintptr_t)pthread_self()) & 0xffff;
-  if( replayOpen.bInterleaved==0 ){
-    sqlite3_mutex *pMutex = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_MAIN);
-    ReplayLog *pOther;
-    sqlite3_mutex_enter(pMutex);
-    for(pOther=replayOpen.pList; pOther; pOther=pOther->pNextOpen){
-      if( pOther->iThread==p->iThread ) replayOpen.bInterleaved = 1;
-    }
-    p->pNextOpen = replayOpen.pList;
-    replayOpen.pList = p;
-    sqlite3_mutex_leave(pMutex);
-  }
 #endif
 }
 
@@ -2048,34 +2052,26 @@ static void replayQueueEnd(sqlite3 *db, int bCommit, int bConflict){
     if( pRead->bHeld ) queueRelease(p, pSeq, pRead->iQueue);
   }
   p->nRead = 0;
-  if( p->bWriterHeld ){
-    queueRelease(p, pSeq, QUEUE_WRITER);
-    p->bWriterHeld = 0;
+  if( p->iFirstSql ){
+    p->usLong = MAX(queueTime()-p->iStart, p->usLong - p->usLong/8);
   }
   if( p->iFirstSql && (bConflict || (p->iTx & 63)==0) ){
     classGet(pSeq, p->iFirstSql, &sClass);
     if( bConflict ){
-      sClass.fail = MIN(sClass.fail+2, CLASS_MXFAIL);
-      sClass.writer = 8<<sClass.fail;
+      sClass.lock |= p->bSerialHeld;
+      if( sClass.serial==0 ) sClass.fail = MIN(sClass.fail+2, CLASS_MXFAIL);
+      sClass.serial = 1<<sClass.fail;
       classPut(pSeq, p->iFirstSql, &sClass);
-    }else if( sClass.fail>0 && sClass.writer==0 ){
+    }else if( sClass.fail>0 && sClass.serial==0 ){
       sClass.fail--;
+      if( sClass.fail==0 ) sClass.lock = 0;
       classPut(pSeq, p->iFirstSql, &sClass);
     }
   }
   p->iFirstSql = 0;
-  if( bConflict==0 && replayOpen.pList ){
-    sqlite3_mutex *pMutex = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_MAIN);
-    ReplayLog **pp;
-    sqlite3_mutex_enter(pMutex);
-    for(pp=&replayOpen.pList; *pp; pp=&(*pp)->pNextOpen){
-      if( *pp==p ){
-        *pp = p->pNextOpen;
-        break;
-      }
-    }
-    sqlite3_mutex_leave(pMutex);
-  }
+  if( p->bShortHeld ) queueRelease(p, pSeq, QUEUE_SHORT);
+  if( p->bSerialHeld ) queueRelease(p, pSeq, QUEUE_SERIAL);
+  p->bShortHeld = p->bSerialHeld = 0;
 #endif
 }
 
@@ -2114,6 +2110,7 @@ static int replayQueue(
   StmtClass sClass;
   ReplayRead *pRead;
   RowidSeq *pSeq;
+  int bLock = 0;
   int eGot;
 
   if( db->nVdbeActive>0 || !sqlite3PagerIsWal(pPager) ) return SQLITE_OK;
@@ -2129,19 +2126,23 @@ static int replayQueue(
 
   if( p->nRun==0 ){
     p->iFirstSql = v->iReplaySql;
-    if( sClass.writer>0 && replayOpen.bInterleaved==0 ){
-      sClass.writer--;
-      classPut(pSeq, v->iReplaySql, &sClass);
-      rc = queueForWriteLock(db, v, pSeq);
-      if( rc!=SQLITE_OK || p->eState!=REPLAY_RECORD ) return rc;
+    if( sClass.serial>0 ){
+      if( (p->iTx % CLASS_NSERIAL)==0 ){
+        sClass.serial--;
+        classPut(pSeq, v->iReplaySql, &sClass);
+      }
+      p->bSerialHeld = queueAcquire(db, pSeq, QUEUE_SERIAL,
+                                    db->busyTimeout, db->busyTimeout)>0;
+      bLock = sClass.lock && p->bSerialHeld && p->usLong<QUEUE_USLOCK;
     }else if( p->nContend>0 && p->nShort>=QUEUE_NSHORT ){
-      int msWait = MIN(db->busyTimeout, QUEUE_MXTURN);
-      eGot = queueAcquire(db, pSeq, QUEUE_WRITER, msWait, 1);
-      p->bWriterHeld = eGot!=0;
+      eGot = queueAcquire(db, pSeq, QUEUE_SHORT, db->busyTimeout, QUEUE_MXTURN);
+      p->bShortHeld = eGot>0;
       if( eGot==2 ) p->nContend = QUEUE_NCONTEND;
     }
     p->iStart = queueTime();
-    if( v->nResColumn==0 || v->mReplayRead==0 ) return SQLITE_OK;
+    if( v->nResColumn==0 || v->mReplayRead==0 ){
+      return bLock ? queueForWriteLock(db, v) : SQLITE_OK;
+    }
   }
 
   pRead = &p->aRead[p->nRead];
@@ -2151,17 +2152,18 @@ static int replayQueue(
   pRead->bWritten = (v->mReplayRead & v->mReplayWrite)!=0;
   if( sClass.score==0 || sClass.score>=CLASS_QUEUE ){
     int msWait = db->busyTimeout;
-    int bNested = 0;
     int i;
-    for(i=0; i<p->nRead; i++) bNested |= p->aRead[i].bHeld;
-    if( bNested ) msWait = MIN(msWait, QUEUE_MXNESTED);
+    for(i=0; i<p->nRead; i++){
+      if( p->aRead[i].bHeld ) msWait = MIN(msWait, QUEUE_MXNESTED);
+    }
     pRead->iQueue = queueIndex(v);
-    eGot = queueAcquire(db, pSeq, pRead->iQueue, msWait, bNested==0);
+    eGot = queueAcquire(db, pSeq, pRead->iQueue, msWait, db->busyTimeout);
     pRead->bHeld = eGot>0;
     pRead->bWaited = eGot>1;
     if( eGot ) *ppRead = pRead;
   }
   p->nRead++;
+  if( bLock ) return queueForWriteLock(db, v);
 
   /* If there is already a snapshot, then what this statement returns might be
   ** out of date. Move to the latest one if what was read so far is not. */
