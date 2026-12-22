@@ -43,8 +43,17 @@ Build the amalgamation with `./configure && make sqlite3.c`, or take the
   described in its [guide](https://github.com/WiseLibs/better-sqlite3/blob/master/docs/compilation.md).
 * **Rust, rusqlite**: build a static `libsqlite3.a` and set `SQLITE3_STATIC=1`,
   `SQLITE3_LIB_DIR` and `SQLITE3_INCLUDE_DIR`. Do not enable `bundled`.
+* **Deno, @db/sqlite**: build a shared library and set `DENO_SQLITE_PATH` to it.
 * **Python and anything linked to the system library**: build a shared library
   and load it with `LD_PRELOAD`.
+
+Drivers change some compile-time options in the SQLite they ship, and a custom
+build loses them. Most important, better-sqlite3 and @db/sqlite turn foreign keys
+on: without `SQLITE_DEFAULT_FOREIGN_KEYS=1` they are silently not enforced. Compare
+`PRAGMA compile_options` before and after the switch.
+
+A database that already exists keeps its journal mode. Run
+`PRAGMA journal_mode=WAL` on it once, otherwise writers still take the lock.
 
 `PRAGMA replay_stats` returns the number of replayed transactions, of
 transactions that had to take the write lock early, and of real conflicts.
