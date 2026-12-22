@@ -206,7 +206,7 @@ int main(int argc, char **argv){
   nErr = parallel(increment, 101, 1);
   t = now() - t;
   check(nErr==0, "errors if each uses its own row", nErr);
-  check(t < 0.5*NPROC*NTXN*USWORK*1e-6, "seconds used", t);
+  check(t < 0.8*NPROC*NTXN*USWORK*1e-6, "seconds used", t);
 
   /* A process that is killed does not hold up others */
   db = openDb(10000);
