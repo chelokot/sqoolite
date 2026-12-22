@@ -67,6 +67,19 @@ static struct {
 } preloadDefault;
 
 /*
+** Used in place of sqlite3_busy_timeout(). Node.js calls that with a timeout of
+** zero for each database it opens, unless the application has specified
+** something else. That would undo SQLITE_DEFAULT_BUSY_TIMEOUT, so a timeout of
+** zero is ignored if the handle has not been used yet.
+*/
+static int preloadBusyTimeout(sqlite3 *db, int ms){
+  if( ms==0 && db->pVdbe==0 && !DbHasProperty(db, 0, DB_SchemaLoaded) ){
+    return SQLITE_OK;
+  }
+  return sqlite3_busy_timeout(db, ms);
+}
+
+/*
 ** Called for each database handle opened by the program.
 */
 static int preloadOpenHook(
@@ -188,6 +201,7 @@ static void preloadFind(Preload *p){
           continue;               /* Not part of the public interface */
         }
         pTo = dlsym(p->pSelf, z);
+        if( pTo==(void*)sqlite3_busy_timeout ) pTo = (void*)preloadBusyTimeout;
         if( pTo==0 ) continue;
         pFrom = (u8*)(p->iBase + aSym[j].st_value);
         if( !preloadInText(p, pFrom)
