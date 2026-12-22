@@ -1761,8 +1761,10 @@ int sqlite3ReplayNewRowid(sqlite3 *db, VdbeCursor *pC, i64 *piRowid){
 #define QUEUE_USTURN  1000
 
 /* Longest time to sleep in one go (in us). The longer a process has been waiting
-** the longer it sleeps, as then there are likely to be many others. */
-#define QUEUE_USSLEEP 2000
+** the longer it sleeps, as then there are likely to be many others. The first is
+** for entries that do not belong to a statement, and are only held briefly. */
+#define QUEUE_USSLEEP1 2000
+#define QUEUE_USSLEEP2  250
 
 /* Longest time to wait (in ms) while there might be others waiting for us */
 #define QUEUE_MXNESTED  50
@@ -1926,10 +1928,11 @@ static int queueAcquire(sqlite3 *db, RowidSeq *pSeq, u16 iQueue, int msWait,
   i64 iStart = 0;                 /* Time of first attempt */
   i64 iTurn = 0;                  /* Time at which holder last changed */
   i64 iProgress = 0;              /* Time at which *pEntry last changed */
+  i64 mxSleep = iQueue<QUEUE_FIRST ? QUEUE_USSLEEP1 : QUEUE_USSLEEP2;
   int nTry = 0;
   int bTake = 0;
   while( 1 ){
-    i64 iNow;
+    i64 iNow, usSleep;
     u64 x = __atomic_load_n(pEntry, __ATOMIC_RELAXED);
     if( bTake && (x & ~(u64)QUEUE_WAITING)!=iPrev ) bTake = 0;
     if( bTake || (QUEUE_HOLDER(x)==0 && (nTry>1 || !(x & QUEUE_WAITING))) ){
@@ -1961,7 +1964,8 @@ static int queueAcquire(sqlite3 *db, RowidSeq *pSeq, u16 iQueue, int msWait,
       __atomic_compare_exchange_n(pEntry, &x, x | QUEUE_WAITING, 0,
                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     }
-    sqlite3OsSleep(db->pVfs, (int)MAX(50, MIN((iNow-iStart)/8, QUEUE_USSLEEP)));
+    usSleep = MIN((iNow-iStart)/8, mxSleep);
+    sqlite3OsSleep(db->pVfs, (int)MAX(usSleep, 50));
     nTry++;
   }
 }
@@ -2181,6 +2185,13 @@ static int replayQueue(
     }
     pRead->iQueue = queueIndex(v);
     eGot = queueAcquire(db, pSeq, pRead->iQueue, msWait, msStall);
+    if( eGot==0 && sClass.score==0 ){
+      /* Perhaps it has become known in the meantime */
+      classGet(pSeq, v->iReplaySql, &sClass);
+      if( sClass.score>=CLASS_QUEUE && msWait==QUEUE_MXUNKNOWN ){
+        eGot = queueAcquire(db, pSeq, pRead->iQueue, msStall, msStall);
+      }
+    }
     pRead->bHeld = eGot>0;
     pRead->bWaited = eGot>1;
     if( eGot ) *ppRead = pRead;
