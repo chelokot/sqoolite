@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y tcl-dev
       - run: ./configure --enable-all --enable-debug
       - run: make -j4 sqlite3.c sqlite3.h
@@ -25,7 +25,7 @@ jobs:
           gcc -O1 -g -fsanitize=address,undefined -DSQLITE_DEBUG -I. test/replaystress.c sqlite3.c -o replaystress -lm
           ./replaystress stress.db 4 300 $GITHUB_RUN_NUMBER
           ./replaystress stress.db 4 300 $GITHUB_RUN_NUMBER 30
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sqoolite-amalgamation
           path: |
